@@ -36,6 +36,10 @@ add_test(NAME preload_gl_safety
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_preload.sh
     $<TARGET_FILE:velocity_runtime> $<TARGET_FILE:preload_helper> $<TARGET_FILE:preload_threads>)
 
+add_test(NAME real_gl_preload_env_isolation
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_real_gl_env.sh
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_real_gl.sh)
+
 add_test(NAME runtime_abi
   COMMAND ${CMAKE_COMMAND} -E env
     VELOCITY_TEST_LIB=$<TARGET_FILE:velocity_runtime>
@@ -113,6 +117,7 @@ foreach(t cli_config_validate cli_config_invalid cli_profile_list cli_doctor_jso
   set_tests_properties(${t} PROPERTIES LABELS "cli;integration")
 endforeach()
 set_tests_properties(preload_gl_safety PROPERTIES LABELS "mock;preload")
+set_tests_properties(real_gl_preload_env_isolation PROPERTIES LABELS "mock;script;preload")
 set_tests_properties(runtime_abi PROPERTIES LABELS "compile;abi")
 set_tests_properties(install_uninstall PROPERTIES LABELS "integration;packaging")
 set_tests_properties(launch_wrapper PROPERTIES LABELS "unit;script")

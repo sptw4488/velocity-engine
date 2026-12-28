@@ -20,10 +20,13 @@ run_with_display() {
 }
 
 # GLX
+# Keep the preload/instrumentation environment scoped to the smoke executable:
+# with dash, `VAR=... shell_function ...` exports VAR into every child spawned
+# inside the function (including xvfb-run and its cleanup tools).
 GLX_OUT="$TMP/glx.json"
 set +e
-LD_PRELOAD="$LIB" VELOCITY_GL_INSTRUMENT=1 VELOCITY_GL_OUTPUT="$GLX_OUT" \
-  run_with_display "$GLX_SMOKE" >"$TMP/glx.log" 2>&1
+run_with_display env LD_PRELOAD="$LIB" VELOCITY_GL_INSTRUMENT=1 \
+  VELOCITY_GL_OUTPUT="$GLX_OUT" "$GLX_SMOKE" >"$TMP/glx.log" 2>&1
 GLX_STATUS=$?
 set -e
 if [ "$GLX_STATUS" -eq 77 ]; then
@@ -51,8 +54,8 @@ fi
 # EGL
 EGL_OUT="$TMP/egl.json"
 set +e
-LD_PRELOAD="$LIB" VELOCITY_GL_INSTRUMENT=1 VELOCITY_GL_OUTPUT="$EGL_OUT" \
-  run_with_display "$EGL_SMOKE" >"$TMP/egl.log" 2>&1
+run_with_display env LD_PRELOAD="$LIB" VELOCITY_GL_INSTRUMENT=1 \
+  VELOCITY_GL_OUTPUT="$EGL_OUT" "$EGL_SMOKE" >"$TMP/egl.log" 2>&1
 EGL_STATUS=$?
 set -e
 if [ "$EGL_STATUS" -eq 77 ]; then
@@ -78,7 +81,8 @@ fi
 
 # No activation -> no report even on real app.
 NO_OUT="$TMP/off.json"
-LD_PRELOAD="$LIB" VELOCITY_GL_OUTPUT="$NO_OUT" run_with_display "$GLX_SMOKE" >/dev/null 2>&1 || true
+run_with_display env LD_PRELOAD="$LIB" VELOCITY_GL_OUTPUT="$NO_OUT" \
+  "$GLX_SMOKE" >/dev/null 2>&1 || true
 if [ -e "$NO_OUT" ]; then
   echo "report written without activation" >&2
   exit 1
