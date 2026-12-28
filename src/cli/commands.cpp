@@ -629,7 +629,7 @@ int command_modes_benchmark(const Options& opts) {
     volatile uint64_t sink = 0;
     for (int i = 0; i < iterations; ++i) {
         auto t0 = std::chrono::steady_clock::now();
-        sink += static_cast<uint64_t>(i);
+        sink = sink + static_cast<uint64_t>(i);
         auto t1 = std::chrono::steady_clock::now();
         off_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
     }

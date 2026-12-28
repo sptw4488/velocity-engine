@@ -171,7 +171,7 @@ void test_process_sampler_thread_perf() {
     std::thread worker([]() {
         for (int i = 0; i < 20; ++i) {
             volatile unsigned long x = 0;
-            for (int j = 0; j < 200000; ++j) x += static_cast<unsigned long>(j);
+            for (int j = 0; j < 200000; ++j) x = x + static_cast<unsigned long>(j);
             (void)x;
             std::this_thread::sleep_for(std::chrono::milliseconds(3));
         }
