@@ -114,9 +114,9 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   refreshed its recorded checksums.
 
 ## Session 6 — GitHub publish & release setup
-- Authenticated GitHub CLI via official device flow as `umut12sj`.
+- Authenticated GitHub CLI via official device flow as `sptw4488`.
 - Audited local repo: clean tree, commit `c6c0e7d`, annotated tag `v0.2.0-rc1`, no secrets/personal paths.
-- Created private repository `https://github.com/umut12sj/velocity-engine` (default branch `main`,
+- Created private repository `https://github.com/sptw4488/velocity-engine` (default branch `main`,
   wiki disabled, issues enabled, description and topics configured).
 - Pushed initial commit and tag without force; verified local/remote main and tag SHAs match.
 - Published pre-release `v0.2.0-rc1` with source archive, binary archive and SHA256SUMS;
@@ -128,3 +128,10 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   - `c2c3464` CI: add xauth dependency and relax noisy drift check
 - Final CI run on `main` (52367031476): all 6 jobs passed (gcc, clang, sanitizers, ubuntu,
   debian, fedora). Release tag remains unchanged at `c6c0e7d`.
+
+## Session 8 — Repository ownership/visibility update
+- Canonical repository moved/renamed to `https://github.com/sptw4488/velocity-engine`.
+- Updated old account references in documentation and local `origin` URL.
+- Repository visibility changed to PUBLIC after full workspace and Git-history secret scan
+  (no secrets found). No source code or performance behavior changed; existing tags,
+  releases, branches, and commit history preserved.

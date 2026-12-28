@@ -10,9 +10,9 @@
 - Pending hardware validation (unclaimed): AMD/NVIDIA, real Proton D3D game, non-x86_64.
 
 ## GitHub / Distribution
-- Repository: https://github.com/umut12sj/velocity-engine (PRIVATE; keep private until license selected)
+- Repository: https://github.com/sptw4488/velocity-engine (PUBLIC; no license file included yet)
 - Default branch: main. Release tag `v0.2.0-rc2` is the current candidate; `v0.2.0-rc1` remains at commit `c6c0e7d`.
-- Release: https://github.com/umut12sj/velocity-engine/releases/tag/v0.2.0-rc2
+- Release: https://github.com/sptw4488/velocity-engine/releases/tag/v0.2.0-rc2
   (pre-release with source archive, linux-x86_64 archive, SHA256SUMS).
 - CI: GitHub Actions green on main after follow-up fixes (`.github/workflows/ci.yml`).
 - Note: follow-up commits after the release tag fix CI portability warnings; tag was not moved.
