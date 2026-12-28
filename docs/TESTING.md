@@ -7,12 +7,13 @@ never presented as validated. Run subsets with CTest label filters.
 |---|---|---|
 | Unit / fixture | `unit`, `fixture` | Parser, config, statistics and synthetic fixture tests (no hardware dependency). |
 | CLI integration | `cli`, `integration` | Exercises built CLI commands and JSON output on the host. |
-| Simulated instrumentation | `mock`, `preload` | Fake GLX provider injected via `LD_PRELOAD` to verify interposition safety. |
+| Simulated instrumentation | `mock`, `preload` | Fake GLX provider injected via `LD_PRELOAD` to verify interposition safety; mock `xvfb-run` test verifies preload env does not leak into the display wrapper. |
+| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, alignment, overflow, realloc, stats, 8-thread/cross-thread/TLS-destructor stress. |
 | Real graphics | `real`, `graphics` | Real system GLX/EGL drivers and real Vulkan loader/Intel ANV. Skips (77) if unavailable. |
 | Vulkan layer | `real`, `graphics`, `vulkan` | Headless Vulkan device and headless swapchain frame loop under the layer. |
 | Compatibility | `real`, `compat` | Proton/Wine environment variable preservation with a real Vulkan process. |
 | Packaging | `integration`, `packaging` | User-local install, reinstall, uninstall and data preservation. |
-| Performance | `perf` | Overhead and stability benchmarks (non-isolated host; variance recorded). |
+| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone velocity-vs-glibc allocator latency/fragmentation/RSS smoke (non-isolated host; variance recorded). |
 
 ## Commands
 
@@ -22,6 +23,7 @@ ctest --test-dir build -L unit
 ctest --test-dir build -L real
 ctest --test-dir build -L packaging
 ctest --test-dir build -L perf
+ctest --test-dir build -L allocator
 ```
 
 ## Hardware pending validation (not tested on the project host)
@@ -34,14 +36,22 @@ ctest --test-dir build -L perf
 
 ## CI
 `.github/workflows/ci.yml` builds and tests on x86_64 Linux (GCC and Clang),
-with `-Werror`, plus an ASan/UBSan job. Hardware-dependent tests exit with CTest
-skip code 77 when a device or display is unavailable.
+with `-Werror`, plus an ASan/UBSan job and a scoped LSan core/CLI step.
+Hardware-dependent tests exit with CTest skip code 77 when a device or display is unavailable.
+
+CI run `52389917309` failed in the LSan step of `real_gl_preload`: under Ubuntu's dash,
+`LD_PRELOAD=... run_with_display ...` exported the preload into `xvfb-run` and its cleanup
+tools, causing `xvfb-run` exit 5 (masking the EGL skip code 77). `tests/test_real_gl.sh`
+now runs `env LD_PRELOAD=... VELOCITY_GL_* smoke` so only the smoke executable is preloaded;
+`real_gl_preload_env_isolation` uses a mock `xvfb-run` that fails if those variables leak
+into the wrapper, and a mock smoke that requires them on the executable.
 
 ## Leak checking (Phase 12 evaluation)
 - `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=1` was run on the ASan/UBSan build.
 - Core and CLI tests pass with LeakSanitizer active.
 - Vulkan layer smoke tests report one 184-byte leak allocated by the system implicit layer
   `libVkLayer_pacer.so`, not by Velocity Engine. CI runs LSan on all tests except those three
-  Vulkan/Proton smoke tests and documents this exclusion.
+  Vulkan/Proton smoke tests and documents this exclusion (29/29 selected tests on the current tree).
 - The standard ASan/UBSan job uses `detect_leaks=0` for LD_PRELOAD safety; it is not presented
-  as full leak validation.
+  as full leak validation. Allocator unit/stress tests run in both the ASan/UBSan and scoped
+  LSan steps.

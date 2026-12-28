@@ -35,11 +35,35 @@
 - CMake package export config is not provided; consumers use installed headers and link
   `libvelocity.so` directly. Installation is plain user-prefix files + Vulkan layer manifest.
 
+## Velocity Memory prototype (Unreleased)
+- `libvelocityalloc.so` is standalone and opt-in: it does not interpose `malloc`/`free`, is
+  not linked into `libvelocity.so` or the CLI, and no application or test process uses it as
+  its global allocator.
+- Slabs are mapped per size class and never unmapped during process lifetime; freed blocks
+  return to per-thread/global free lists only. Large mappings are unmapped on free, but
+  shrinking a large realloc in place does not release tail pages.
+- `velocity_alloc_usable_size()` returns requested bytes for over-aligned allocations and
+  class capacity for normal small/large allocations. `realloc` preserves alignment when grown.
+- Over-aligned allocations consume an internal raw allocation (rounded up), so their RSS is
+  higher than requested; single global per-class overflow locks are used on cache miss/overflow.
+- Double-free/invalid-free detection relies on header magic; it is not a substitute for
+  sanitizers and cannot validate arbitrary/unmapped pointers.
+- `velocity-allocator-bench` is a non-isolated host microbenchmark; timing includes
+  `clock_gettime` overhead (~28–29 ns P50 here). Results are not application performance
+  claims or allocator superiority evidence.
+- No config/CLI switch exists yet to select Velocity Memory for an application; next work is
+  slab reclaim/verification APIs and further optimization modules before considering any
+  isolated opt-in preload shim.
+
 ## Platform behavior
 - PSI (`/proc/pressure/*`) unavailable on the host; reported unavailable.
 - Tested iGPU exposes no `gt/*`/`hwmon` sysfs telemetry; GPU metric values unavailable.
 - ASan/UBSan builds require `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0` for
-  LD_PRELOAD tests; CI sets this for the sanitizer job.
+  LD_PRELOAD tests; CI sets this for the sanitizer job. The scoped LSan step excludes the
+  three Vulkan/Proton smoke tests due to third-party `libVkLayer_pacer.so`.
+- On dash (`/bin/sh` on Ubuntu/Debian), `VAR=... shell_function ...` exports `VAR` into all
+  children spawned by the function. `tests/test_real_gl.sh` therefore scopes `LD_PRELOAD`
+  through `env` at the smoke executable; `real_gl_preload_env_isolation` guards this.
 
 ## CLI behavior
 - `velocity report` always emits JSON.

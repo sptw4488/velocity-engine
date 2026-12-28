@@ -3,8 +3,9 @@
 Modular, low-overhead Linux gaming diagnostics and optimization framework.
 **Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
 
-Status: **0.2.0-rc2** (Phases 0–13). 28/28 tests pass in Release, `-Werror`, and ASan/UBSan builds on the test host.
+Status: **0.2.0-rc2** (Phases 0–14 work in progress toward 0.3). 32/32 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 29/29.
 Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
+A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking; it does **not** replace the system allocator.
 
 ## Build
 
@@ -20,10 +21,12 @@ ctest --test-dir build --output-on-failure
 Targets:
 - `velocity` — CLI
 - `velocity-monitor` — real-time monitor (`--json` for JSON lines)
-- `velocity-alloc-bench` — isolated allocator benchmark helper
+- `velocity-alloc-bench` — isolated allocator benchmark helper (child-process LD_PRELOAD comparison)
+- `velocity-allocator-bench` — standalone latency/fragmentation/RSS benchmark for `libvelocityalloc`
+- `libvelocityalloc.so` — standalone Velocity Memory allocator prototype (C11 C ABI; opt-in, no interposition)
 - `libvelocity.so` — runtime C ABI + opt-in GLX/EGL swap instrumentation
 - `libVkLayer_velocity.so` — observational Vulkan layer
-- `velocity-alloc-bench` and `libvelocity_core.a`
+- `velocity-alloc-bench`, `velocity-allocator-bench`, and `libvelocity_core.a`
 
 ## Install / Uninstall (user-local)
 
@@ -31,8 +34,9 @@ Targets:
 ./scripts/install.sh                 # installs to ~/.local
 ./scripts/uninstall.sh               # removes only manifest-listed files
 ```
-Installs `velocity`, `velocity-monitor`, `velocity-alloc-bench`, `velocity-launch`,
-`libvelocity.so`, `libVkLayer_velocity.so`, headers, Vulkan layer manifest, and config example.
+Installs `velocity`, `velocity-monitor`, `velocity-alloc-bench`, `velocity-allocator-bench`,
+`velocity-launch`, `libvelocity.so`, `libvelocityalloc.so`, `libVkLayer_velocity.so`,
+headers, Vulkan layer manifest, and config example.
 Use `PREFIX=/path ./scripts/install.sh` for another prefix.
 
 ## Usage
@@ -73,6 +77,9 @@ velocity-launch -- <command>
 
 ```sh
 python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
+# Velocity Memory prototype (standalone; compares against glibc in separate processes):
+./build/velocity-allocator-bench --allocator velocity --operations 200000 --json
+./build/velocity-allocator-bench --allocator glibc --operations 200000 --json
 ```
 
 ## Implemented diagnostics
@@ -90,6 +97,10 @@ python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
   GPU/waits only when present in trace.
 - **Optimizations (opt-in, reversible)**: low-overhead CPU collection and static query
   caching. Default diagnostics profile leaves them off and makes no system changes.
+- **Velocity Memory (prototype)**: standalone C11 allocator library with size classes,
+  per-thread caches, mmap-backed slabs/large allocations, alignment/overflow checks,
+  double-free detection, and atomic stats. Available as `libvelocityalloc.so`; not linked
+  into the runtime, not used as the global allocator, and not yet a drop-in `malloc` replacement.
 
 ## Supported vs untested hardware
 
@@ -106,21 +117,28 @@ python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
 - Linux x86_64, glibc, libstdc++, libm, libgcc_s (no root required).
 - Optional and detected at runtime: Vulkan loader/driver, libdrm, GLX/EGL, NVML, Mesa.
 - Build requires CMake >= 3.20, Ninja, C++20 compiler, POSIX headers, libdl.
-- No license file is currently included; add the intended license before public redistribution.
+- No license file is included yet. The repository is public without an explicit license
+  (default copyright applies); the project owner still needs to choose and add license terms.
 
 ## Honest limitations (current)
 
 - GPU execution time, displayed-frame timing, and input-to-photon latency are not observed
   and are never claimed.
 - Vulkan layer validated on Intel ANV only; AMD/NVIDIA hardware validation unavailable.
-- OpenGL preload validated with a fake GLX provider, not a real GLX/EGL app.
+- Real OpenGL preload is validated with system Mesa GLX and EGL smoke apps (`glx_smoke`,
+  `egl_smoke`), not real game titles.
 - On the tested Intel host no i915 `gt/*`/`hwmon` telemetry exists; GPU metrics report unavailable.
-- No kernel modules, no clock/governor/affinity/scheduler changes, no allocator replacement,
-  no network telemetry.
+- Velocity Memory is a prototype evaluated through direct API calls; it does not interpose
+  `malloc`/`free`, does not reclaim mapped slabs until process exit, and its benchmark is a
+  local microbenchmark on a non-isolated host, not evidence of application performance gains.
+- No kernel modules, no clock/governor/affinity/scheduler changes, no automatic allocator
+  replacement, no network telemetry.
 
 ## Testing
 See `docs/TESTING.md` for evidence categories (unit/fixture/mock/real/packaging/perf)
 and pending hardware validation. CI: `.github/workflows/ci.yml`.
-Sanitizer runs use `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0` for LD_PRELOAD tests.
+The sanitizer job runs `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0` for the
+preload-safe suite and a scoped `detect_leaks=1` core/CLI run (three Vulkan/Proton tests
+excluded for a leak in the third-party `libVkLayer_pacer.so`).
 
 See `KNOWN_ISSUES.md` for the full list.

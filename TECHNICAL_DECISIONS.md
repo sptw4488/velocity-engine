@@ -57,3 +57,10 @@ AMD/NVIDIA/Proton-game validation is explicitly pending rather than simulated as
 ## TD-014 Packaging lifecycle
 Installation is user-prefix based; uninstall removes only manifest-listed files. User config
 and report directories (XDG) are outside the install manifest and are verified preserved.
+
+## TD-015 Velocity Memory standalone allocator prototype
+The allocator is a separate C11 target (`libvelocityalloc.so`) with its own C ABI header and
+tests, not linked into `libvelocity.so` and not interposing libc malloc. It uses size classes,
+thread-local caches, mmap-backed slabs/large spans, explicit overflow/alignment checks and
+atomic stats. Interposition/global replacement remains prohibited until the standalone
+module is robust and opt-in per-process evaluation is explicitly configured and measured.

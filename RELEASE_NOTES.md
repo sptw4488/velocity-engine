@@ -21,8 +21,8 @@ lifecycle, ASan/UBSan, LSan core/CLI, and all GitHub Actions jobs on the release
 
 Pending explicitly unclaimed validation: AMD/NVIDIA hardware and drivers, real
 Proton+DXVK/VKD3D-Proton game title, non-x86_64 architectures, GPU execution/display/
-input-to-photon timing. No license file is included yet; keep the repository private until
-the license is chosen.
+input-to-photon timing. No license file is included; the repository was later made public
+without an explicit license (default copyright applies), and license selection remains pending.
 
 ## Known Limitations
 See `KNOWN_ISSUES.md`. Highlights: CPU-side presented timestamps only, preload reports

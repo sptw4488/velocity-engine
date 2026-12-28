@@ -98,8 +98,29 @@ endif()
 add_executable(velocity-alloc-bench src/bench/alloc_bench.cpp)
 target_compile_definitions(velocity-alloc-bench PRIVATE VELOCITY_ALLOC_BENCH=1)
 
+# Standalone Velocity Memory allocator prototype (C ABI, not interposing).
+add_library(velocity_alloc SHARED src/alloc/alloc.c)
+target_include_directories(velocity_alloc PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(velocity_alloc PRIVATE _GNU_SOURCE)
+target_link_libraries(velocity_alloc PRIVATE Threads::Threads)
+set_target_properties(velocity_alloc PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+  OUTPUT_NAME velocityalloc
+)
+
+add_executable(velocity-allocator-bench src/alloc/allocator_bench.c)
+target_link_libraries(velocity-allocator-bench PRIVATE velocity_alloc)
+target_compile_definitions(velocity-allocator-bench PRIVATE _GNU_SOURCE)
+
 install(TARGETS velocity velocity-monitor velocity-alloc-bench
+  velocity-allocator-bench
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(TARGETS velocity_alloc
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(PROGRAMS scripts/velocity-launch.sh
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME velocity-launch

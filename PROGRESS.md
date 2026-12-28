@@ -116,8 +116,9 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
 ## Session 6 — GitHub publish & release setup
 - Authenticated GitHub CLI via official device flow as `sptw4488`.
 - Audited local repo: clean tree, commit `c6c0e7d`, annotated tag `v0.2.0-rc1`, no secrets/personal paths.
-- Created private repository `https://github.com/sptw4488/velocity-engine` (default branch `main`,
-  wiki disabled, issues enabled, description and topics configured).
+- Created repository `https://github.com/sptw4488/velocity-engine` (default branch `main`,
+  wiki disabled, issues enabled, description and topics configured; visibility was private at
+  creation and changed to PUBLIC in Session 8).
 - Pushed initial commit and tag without force; verified local/remote main and tag SHAs match.
 - Published pre-release `v0.2.0-rc1` with source archive, binary archive and SHA256SUMS;
   downloaded assets and verified checksums.
@@ -135,3 +136,39 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
 - Repository visibility changed to PUBLIC after full workspace and Git-history secret scan
   (no secrets found). No source code or performance behavior changed; existing tags,
   releases, branches, and commit history preserved.
+
+## Session 9 — CI failure diagnosis and real_gl_preload isolation fix
+- Verified remote state (`gh api`): PUBLIC repo `sptw4488/velocity-engine`, `main` at `9b189ba`,
+  rc1/rc2 pre-releases and tags preserved; workspace and full Git-history secret scan clean.
+- Root-caused failed CI run `52389917309` (sanitizers job, LSan step): `real_gl_preload` got
+  `EGL real test failed (5)` with `xvfb-run: error: problem while cleaning up temporary directory`.
+  `tests/test_real_gl.sh` used `LD_PRELOAD=... run_with_display ...`; under Ubuntu's dash,
+  assigning env vars before a shell function exports them into all children inside the function,
+  leaking `LD_PRELOAD=libvelocity.so` into `xvfb-run`/Xvfb/xauth/rm cleanup. Local bash did not
+  export them, which explained why local runs passed.
+- Fixed `tests/test_real_gl.sh` to scope `LD_PRELOAD`/`VELOCITY_GL_*` via `env` to the smoke
+  executable only, inside both direct-display and `xvfb-run -a` paths; GLX/EGL skip 77 behavior
+  preserved.
+- Added `tests/test_real_gl_env.sh` regression test with mock `xvfb-run` that fails if any
+  preload/instrumentation env leaks into the wrapper, and verifies the smoke executable receives it.
+- Verification (Release, strict `-Werror`, GCC/Clang, ASan/UBSan, scoped LSan) recorded in
+  HANDOFF/BENCHMARK_RESULTS; remote CI run on the new commit is authoritative.
+
+## Session 10 — Phase 14: Velocity Memory standalone allocator prototype
+- Added `include/velocity/alloc.h` and `src/alloc/alloc.c` (`libvelocityalloc.so`, C11 C ABI):
+  16-byte-aligned small size classes (16..32768), per-thread free caches with pthread key
+  destructor flush, mutex-protected per-class global overflow lists, mmap-backed 64 KiB+ slabs,
+  direct mmap for large allocations, over-aligned allocations, zeroing/overflow checks,
+  realloc growth/shrink with alignment preservation, double-free/invalid-free detection, and
+  thread-safe atomic stats. Not linked into `libvelocity.so`; no malloc interposition.
+- Added `tests/test_alloc.c`: basic sizes, calloc zeroing/overflow, aligned allocations and
+  invalid alignment, realloc grow/shrink/overflow/large/aligned preservation, double-free
+  detection, stats live-byte accounting, large mapping release, 8-thread stress, cross-thread
+  free, and short-lived thread TLS destructor flush loops.
+- Added `src/alloc/allocator_bench.c` (`velocity-allocator-bench`): per-call malloc/free/realloc
+  latency P50/P95/P99, timer overhead baseline, usable-overhead fragmentation phase, VmHWM/RSS
+  reporting, velocity vs glibc selected per process, JSON/human output.
+- CMake integration: shared `velocity_alloc` target (`libvelocityalloc.so`), benchmark target,
+  install rules, `alloc_unit`/`alloc_bench_smoke`/`alloc_bench_glibc_smoke` tests; docs updated.
+- Verified: 32/32 tests pass in Release, strict `-Werror`, GCC and Clang; ASan/UBSan 32/32;
+  scoped LSan 29/29; benchmark evidence recorded in `BENCHMARK_RESULTS.md`.

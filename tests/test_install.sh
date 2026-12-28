@@ -22,9 +22,13 @@ fi
 for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
+  "$PREFIX/bin/velocity-alloc-bench" \
+  "$PREFIX/bin/velocity-allocator-bench" \
   "$PREFIX/bin/velocity-launch" \
   "$LIBDIR/libvelocity.so" \
+  "$LIBDIR/libvelocityalloc.so" \
   "$PREFIX/include/velocity/runtime.h" \
+  "$PREFIX/include/velocity/alloc.h" \
   "$PREFIX/share/velocity-engine/velocity.conf.example"; do
   if [ ! -e "$f" ]; then
     echo "missing installed file: $f" >&2
@@ -41,8 +45,11 @@ echo "keep me" > "$UNRELATED"
 for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
+  "$PREFIX/bin/velocity-allocator-bench" \
   "$LIBDIR/libvelocity.so.0" \
-  "$PREFIX/include/velocity/runtime.h"; do
+  "$LIBDIR/libvelocityalloc.so.0" \
+  "$PREFIX/include/velocity/runtime.h" \
+  "$PREFIX/include/velocity/alloc.h"; do
   if [ -e "$f" ]; then
     echo "not removed: $f" >&2
     exit 1

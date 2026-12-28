@@ -2,6 +2,32 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
+## [Unreleased] - CI reliability and Velocity Memory prototype
+### Added
+- Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
+  `include/velocity/alloc.h`): size classes (16–32768 B), per-thread free caches with
+  destructor flush, mmap-backed slabs and large spans, over-aligned allocations,
+  calloc/realloc with overflow checks, double-free detection, atomic stats.
+  Not linked into `libvelocity.so` and not interposing `malloc`/`free`.
+- `velocity-allocator-bench` standalone latency (P50/P95/P99), usable-overhead
+  fragmentation and peak-RSS benchmark for velocity vs glibc (separate processes, JSON).
+- `tests/test_alloc.c` unit/multithread/cross-thread/TLS-churn tests and
+  `tests/test_real_gl_env.sh` mock `xvfb-run` environment-isolation regression test.
+- CMake shared target/install rules for `velocity_alloc`, benchmark target, and four new
+  CTest entries (`alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
+  `real_gl_preload_env_isolation`).
+
+### Fixed
+- `tests/test_real_gl.sh`: `LD_PRELOAD`/`VELOCITY_GL_*` now apply only to the smoke
+  executables via `env`, preventing dash from exporting the preload into `xvfb-run` and
+  its cleanup tools (root cause of CI run `52389917309` LSan `real_gl_preload` exit 5).
+- Corrected stale docs: repository is public (without a LICENSE file), real GLX/EGL tests
+  exist, and historical rc1 checklist status is marked as historical.
+
+### Verification
+- Release, strict `-Werror`, GCC, Clang, ASan/UBSan: 32/32 tests pass; scoped LSan 29/29.
+  3 Vulkan/Proton tests remain excluded from LSan due to third-party `libVkLayer_pacer.so`.
+
 ## [0.2.0-rc2] - CI portability fixes
 ### Fixed
 - GCC 12 `-Werror` failures in JSON string construction and volatile compound assignments.
@@ -9,7 +35,7 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 - Install tests now detect `lib/` vs `lib64/` layouts (Fedora compatibility).
 - GitHub CI installs `xauth` for Xvfb GL tests.
 - Stability test no longer treats bare-timer/sanitizer drift noise as failure.
-- CI documented: GCC, Clang, ASan/UBSan, LSan core/CLI, Ubuntu, Debian, Fedora jobs pass on main.
+- CI at the `v0.2.0-rc2` tag: GCC, Clang, ASan/UBSan, LSan core/CLI, Ubuntu, Debian, Fedora jobs passed on main. (A later docs commit run `52389917309` exposed the dash `real_gl_preload` preload leak fixed under Unreleased.)
 
 ## [0.2.0-rc1] - Phase 11–13
 ### Added

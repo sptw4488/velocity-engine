@@ -16,6 +16,8 @@
 | 11 | Real-world validation: thread perf, real GL/Vulkan/Proton env tests, CI, packaging lifecycle, perf/stability | Done |
 | 12 | Release candidate audit, security/reliability fixes, CI expansion, release docs | Done |
 | 13 | Release & distribution: source/binary packages, clean builds, checksums, checklist | Done |
+| 14 | Velocity Memory standalone allocator prototype: C ABI, size classes/TLS caches/mmap slabs, stress tests, latency/fragmentation/RSS benchmark, install/CMake/docs | Done (prototype) |
+| 15 | Further optimization modules and allocator hardening: slab reclaim/decommit, verification API, config-gated evaluation, optional isolated opt-in shim | Planned |
 
 ## Remaining / pending hardware validation (explicitly not claimed)
 - AMD GPU telemetry (amdgpu) on real hardware.

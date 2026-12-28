@@ -30,9 +30,12 @@ for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
   "$PREFIX/bin/velocity-alloc-bench" \
+  "$PREFIX/bin/velocity-allocator-bench" \
   "$PREFIX/bin/velocity-launch" \
   "$LIBDIR/libvelocity.so" \
+  "$LIBDIR/libvelocityalloc.so" \
   "$PREFIX/include/velocity/runtime.h" \
+  "$PREFIX/include/velocity/alloc.h" \
   "$PREFIX/share/velocity-engine/velocity.conf.example" \
   "$PREFIX/share/vulkan/explicit_layer.d/VkLayer_velocity.json"; do
   [ -e "$f" ] || { echo "missing installed file: $f" >&2; exit 1; }
@@ -83,9 +86,12 @@ for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
   "$PREFIX/bin/velocity-alloc-bench" \
+  "$PREFIX/bin/velocity-allocator-bench" \
   "$PREFIX/bin/velocity-launch" \
   "$LIBDIR/libvelocity.so.0" \
+  "$LIBDIR/libvelocityalloc.so.0" \
   "$PREFIX/include/velocity/runtime.h" \
+  "$PREFIX/include/velocity/alloc.h" \
   "$PREFIX/share/vulkan/explicit_layer.d/VkLayer_velocity.json"; do
   [ ! -e "$f" ] || { echo "not removed after uninstall: $f" >&2; exit 1; }
 done

@@ -1,5 +1,10 @@
 # Velocity Engine 0.2.0-rc1 — Release Checklist
 
+> Historical checklist for the 0.2.0-rc1 tag/package session, preserved for provenance.
+> Subsequent sessions published the repository (now PUBLIC), ran GitHub Actions CI,
+> and published 0.2.0-rc2; see `PROGRESS.md` Sessions 6–10 and `HANDOFF.md` for current state.
+> Test counts below (28/28) refer to that historical session; current tree has 32 tests.
+
 Date: 2026-12-28
 Host: CachyOS Linux 7.4.0-1-cachyos x86_64, Intel i5-1145G7, Intel i915 iGPU
 Toolchain: GCC 16.2.1, Clang 23.1.7, CMake 4.5.2, Ninja 1.13.2
@@ -7,12 +12,12 @@ Toolchain: GCC 16.2.1, Clang 23.1.7, CMake 4.5.2, Ninja 1.13.2
 ## 1. Git / source audit
 - [x] Workspace inspected; no personal paths, credentials, tokens, or secrets found in source.
 - [x] `.gitignore` added for build trees and `dist/`.
-- [x] Git repository initialized locally (`git init`); no commit and no push performed.
+- [x] Git repository initialized locally (`git init`); at rc1 packaging time no commit and no push had been performed (later committed/pushed in Session 6).
 - [x] Staged source files listed in git status; no build outputs or packages staged.
 - [x] Source archive audited: no `build*/`, `dist/`, `.git/`, or personal paths.
 - [x] Staged source tree matches the source archive (RELEASE_CHECKLIST excluded by design).
 - [x] `git diff --cached --check` clean; no staged build outputs or temporary files.
-- [ ] GitHub Actions workflow not executed remotely in this session (configured only).
+- [x] Historical note: GitHub Actions was not executed remotely in this rc1 session; remote CI was configured and run in later sessions (see `PROGRESS.md` Session 6+).
 
 ## 2. Release packages
 | Artifact | Size (bytes) | SHA256 |
@@ -46,9 +51,10 @@ Toolchain: GCC 16.2.1, Clang 23.1.7, CMake 4.5.2, Ninja 1.13.2
 - [x] Supported vs pending hardware clearly separated (Intel/Mesa/ANV validated; AMD/NVIDIA pending).
 - [x] Known limitations preserved in KNOWN_ISSUES.md.
 - [x] Example CLI commands executed successfully against the current build/package.
-- [x] No license file included; project owner must add the intended license before public redistribution.
+- [x] No license file is included; license selection remains pending. The repository was made
+      public in Session 8 without adding a LICENSE file.
 
 ## 5. Release decision
 **DISTRIBUTION READY** — validated x86_64 Linux technical artifacts are reproducible and tested.
 Pending, explicitly unclaimed: AMD/NVIDIA hardware, real Proton+DXVK/VKD3D-Proton game title,
-non-x86_64 architectures, remote CI execution, and license selection.
+non-x86_64 architectures, and license selection (remote CI was executed in later sessions).
