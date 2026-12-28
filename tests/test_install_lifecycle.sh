@@ -17,12 +17,21 @@ MANIFEST="$BUILD_DIR/install_manifest.txt"
 # 1) Clean install into temp prefix
 cmake --install "$BUILD_DIR" --prefix "$PREFIX" --strip >/dev/null
 
+if [ -e "$PREFIX/lib/libvelocity.so" ]; then
+  LIBDIR="$PREFIX/lib"
+elif [ -e "$PREFIX/lib64/libvelocity.so" ]; then
+  LIBDIR="$PREFIX/lib64"
+else
+  echo "missing installed libvelocity.so in lib/ or lib64/" >&2
+  exit 1
+fi
+
 for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
   "$PREFIX/bin/velocity-alloc-bench" \
   "$PREFIX/bin/velocity-launch" \
-  "$PREFIX/lib/libvelocity.so" \
+  "$LIBDIR/libvelocity.so" \
   "$PREFIX/include/velocity/runtime.h" \
   "$PREFIX/share/velocity-engine/velocity.conf.example" \
   "$PREFIX/share/vulkan/explicit_layer.d/VkLayer_velocity.json"; do
@@ -49,7 +58,7 @@ if command -v readelf >/dev/null 2>&1; then
     echo "installed binary contains RPATH/RUNPATH" >&2
     exit 1
   fi
-  if readelf -d "$PREFIX/lib/libvelocity.so" | grep -qE 'RPATH|RUNPATH'; then
+  if readelf -d "$LIBDIR/libvelocity.so" | grep -qE 'RPATH|RUNPATH'; then
     echo "installed library contains RPATH/RUNPATH" >&2
     exit 1
   fi
@@ -75,7 +84,7 @@ for f in \
   "$PREFIX/bin/velocity-monitor" \
   "$PREFIX/bin/velocity-alloc-bench" \
   "$PREFIX/bin/velocity-launch" \
-  "$PREFIX/lib/libvelocity.so.0" \
+  "$LIBDIR/libvelocity.so.0" \
   "$PREFIX/include/velocity/runtime.h" \
   "$PREFIX/share/vulkan/explicit_layer.d/VkLayer_velocity.json"; do
   [ ! -e "$f" ] || { echo "not removed after uninstall: $f" >&2; exit 1; }

@@ -30,7 +30,12 @@ std::string json_escape(std::string_view s) {
 }
 
 std::string json_string(std::string_view s) {
-    return "\"" + json_escape(s) + "\"";
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    out += json_escape(s);
+    out.push_back('"');
+    return out;
 }
 
 std::string json_bool(bool b) {

@@ -84,7 +84,6 @@ private:
     };
     int pid_ = 0;
     bool has_prev_ = false;
-    uint64_t prev_ticks_ = 0;
     std::chrono::steady_clock::time_point prev_time_{};
     std::map<int, ThreadPrev> prev_threads_;
     int perf_fds_[4] = {-1, -1, -1, -1};

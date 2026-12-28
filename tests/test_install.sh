@@ -10,11 +10,20 @@ trap 'rm -rf "$TMP"' EXIT
 PREFIX="$TMP/prefix"
 cmake --install "$BUILD_DIR" --prefix "$PREFIX" --strip >/dev/null
 
+if [ -e "$PREFIX/lib/libvelocity.so" ]; then
+  LIBDIR="$PREFIX/lib"
+elif [ -e "$PREFIX/lib64/libvelocity.so" ]; then
+  LIBDIR="$PREFIX/lib64"
+else
+  echo "missing installed libvelocity.so in lib/ or lib64/" >&2
+  exit 1
+fi
+
 for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
   "$PREFIX/bin/velocity-launch" \
-  "$PREFIX/lib/libvelocity.so" \
+  "$LIBDIR/libvelocity.so" \
   "$PREFIX/include/velocity/runtime.h" \
   "$PREFIX/share/velocity-engine/velocity.conf.example"; do
   if [ ! -e "$f" ]; then
@@ -32,7 +41,7 @@ echo "keep me" > "$UNRELATED"
 for f in \
   "$PREFIX/bin/velocity" \
   "$PREFIX/bin/velocity-monitor" \
-  "$PREFIX/lib/libvelocity.so.0" \
+  "$LIBDIR/libvelocity.so.0" \
   "$PREFIX/include/velocity/runtime.h"; do
   if [ -e "$f" ]; then
     echo "not removed: $f" >&2
