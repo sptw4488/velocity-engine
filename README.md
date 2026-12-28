@@ -3,7 +3,7 @@
 Modular, low-overhead Linux gaming diagnostics and optimization framework.
 **Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
 
-Status: **0.2.0-rc1** (Phases 0–13). 28/28 tests pass in Release, `-Werror`, and ASan/UBSan builds on the test host.
+Status: **0.2.0-rc2** (Phases 0–13). 28/28 tests pass in Release, `-Werror`, and ASan/UBSan builds on the test host.
 Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
 
 ## Build

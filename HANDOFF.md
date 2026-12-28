@@ -1,7 +1,7 @@
 # Handoff
 
 ## Current State
-- Phases 0–13 complete. Release candidate version: 0.2.0-rc1.
+- Phases 0–13 complete. Release candidate version: 0.2.0-rc2.
 - Distribution artifacts built and verified in `dist/` (see `RELEASE_CHECKLIST.md`, `dist/SHA256SUMS`).
 - Local git repo initialized; source staged for commit, no commit/push performed.
 - Release, strict `-Werror`, ASan/UBSan: 28/28 tests pass. LSan core/CLI: 25/25 pass.
@@ -11,8 +11,8 @@
 
 ## GitHub / Distribution
 - Repository: https://github.com/umut12sj/velocity-engine (PRIVATE; keep private until license selected)
-- Default branch: main. Release tag `v0.2.0-rc1` points to commit `c6c0e7d`.
-- Release: https://github.com/umut12sj/velocity-engine/releases/tag/v0.2.0-rc1
+- Default branch: main. Release tag `v0.2.0-rc2` is the current candidate; `v0.2.0-rc1` remains at commit `c6c0e7d`.
+- Release: https://github.com/umut12sj/velocity-engine/releases/tag/v0.2.0-rc2
   (pre-release with source archive, linux-x86_64 archive, SHA256SUMS).
 - CI: GitHub Actions green on main after follow-up fixes (`.github/workflows/ci.yml`).
 - Note: follow-up commits after the release tag fix CI portability warnings; tag was not moved.

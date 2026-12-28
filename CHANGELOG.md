@@ -1,6 +1,15 @@
 # Changelog
 
-All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc1.
+All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
+
+## [0.2.0-rc2] - CI portability fixes
+### Fixed
+- GCC 12 `-Werror` failures in JSON string construction and volatile compound assignments.
+- Clang `-Wunused-private-field` failure after removing unused `prev_ticks_`.
+- Install tests now detect `lib/` vs `lib64/` layouts (Fedora compatibility).
+- GitHub CI installs `xauth` for Xvfb GL tests.
+- Stability test no longer treats bare-timer/sanitizer drift noise as failure.
+- CI documented: GCC, Clang, ASan/UBSan, LSan core/CLI, Ubuntu, Debian, Fedora jobs pass on main.
 
 ## [0.2.0-rc1] - Phase 11–13
 ### Added
