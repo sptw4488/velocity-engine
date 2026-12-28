@@ -112,3 +112,19 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
 - Rebuilt release packages after documentation finalization so the source archive matches
   the staged source tree (RELEASE_CHECKLIST excluded from source archive by design) and
   refreshed its recorded checksums.
+
+## Session 6 — GitHub publish & release setup
+- Authenticated GitHub CLI via official device flow as `umut12sj`.
+- Audited local repo: clean tree, commit `c6c0e7d`, annotated tag `v0.2.0-rc1`, no secrets/personal paths.
+- Created private repository `https://github.com/umut12sj/velocity-engine` (default branch `main`,
+  wiki disabled, issues enabled, description and topics configured).
+- Pushed initial commit and tag without force; verified local/remote main and tag SHAs match.
+- Published pre-release `v0.2.0-rc1` with source archive, binary archive and SHA256SUMS;
+  downloaded assets and verified checksums.
+- Initial CI on release commit failed on Clang unused field, GCC 12 warnings and Debian/Fedora
+  portability tests. Fixed in follow-up commits:
+  - `f39eb81` CI: fix GCC 12/Clang warnings and portable libdir tests
+  - `0b31721` CI: avoid deprecated volatile compound assignments
+  - `c2c3464` CI: add xauth dependency and relax noisy drift check
+- Final CI run on `main` (52367031476): all 6 jobs passed (gcc, clang, sanitizers, ubuntu,
+  debian, fedora). Release tag remains unchanged at `c6c0e7d`.

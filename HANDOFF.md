@@ -9,6 +9,14 @@
 - Decision: RELEASE CANDIDATE READY for validated x86_64 Linux Intel/Mesa/ANV environment.
 - Pending hardware validation (unclaimed): AMD/NVIDIA, real Proton D3D game, non-x86_64.
 
+## GitHub / Distribution
+- Repository: https://github.com/umut12sj/velocity-engine (PRIVATE; keep private until license selected)
+- Default branch: main. Release tag `v0.2.0-rc1` points to commit `c6c0e7d`.
+- Release: https://github.com/umut12sj/velocity-engine/releases/tag/v0.2.0-rc1
+  (pre-release with source archive, linux-x86_64 archive, SHA256SUMS).
+- CI: GitHub Actions green on main after follow-up fixes (`.github/workflows/ci.yml`).
+- Note: follow-up commits after the release tag fix CI portability warnings; tag was not moved.
+
 ## Environment
 - CachyOS 7.4.0 x86_64, GCC 16.2.1, CMake 4.5.2, Ninja 1.13.2 (Clang 23.1.7 available).
 - Intel i5-1145G7 / i915 iGPU; Vulkan loader 1.4.370 + Intel ANV; real Mesa GLX/EGL.
