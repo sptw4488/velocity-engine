@@ -1,0 +1,19 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_VELOCITY_diagnostics",
+    "type": "GLOBAL",
+    "library_path": "@VELOCITY_LAYER_LIBRARY_PATH@",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Velocity Engine observational diagnostics layer",
+    "functions": {
+      "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+    },
+    "disable_environment": {
+      "VELOCITY_VK_LAYER_DISABLE": "1"
+    }
+  }
+}

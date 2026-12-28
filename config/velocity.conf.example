@@ -1,0 +1,27 @@
+# Velocity Engine example configuration
+# Copy to ~/.config/velocity-engine/velocity.conf and edit as needed.
+
+[general]
+profile = diagnostics
+log_level = info
+output_format = text
+telemetry_enabled = false
+telemetry_interval_ms = 1000
+telemetry_buffer_frames = 2048
+
+[instrumentation]
+vulkan_layer = false
+opengl_preload = false
+capture_frametimes = false
+
+[diagnostics]
+cpu = true
+memory = true
+gpu = true
+pressure = true
+perf_counters = false
+
+[optimization]
+enabled = false
+low_overhead_collector = false
+cache_static_queries = false

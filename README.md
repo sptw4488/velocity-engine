@@ -1,0 +1,126 @@
+# Velocity Engine
+
+Modular, low-overhead Linux gaming diagnostics and optimization framework.
+**Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
+
+Status: **0.2.0-rc1** (Phases 0–13). 28/28 tests pass in Release, `-Werror`, and ASan/UBSan builds on the test host.
+Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
+
+## Build
+
+Requirements: CMake >= 3.20, Ninja, C++20 compiler, POSIX/Linux headers, libdl.
+Optional: Vulkan headers/loader (layer build/tests), GLX/EGL headers, libdrm, NVML.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Targets:
+- `velocity` — CLI
+- `velocity-monitor` — real-time monitor (`--json` for JSON lines)
+- `velocity-alloc-bench` — isolated allocator benchmark helper
+- `libvelocity.so` — runtime C ABI + opt-in GLX/EGL swap instrumentation
+- `libVkLayer_velocity.so` — observational Vulkan layer
+- `velocity-alloc-bench` and `libvelocity_core.a`
+
+## Install / Uninstall (user-local)
+
+```sh
+./scripts/install.sh                 # installs to ~/.local
+./scripts/uninstall.sh               # removes only manifest-listed files
+```
+Installs `velocity`, `velocity-monitor`, `velocity-alloc-bench`, `velocity-launch`,
+`libvelocity.so`, `libVkLayer_velocity.so`, headers, Vulkan layer manifest, and config example.
+Use `PREFIX=/path ./scripts/install.sh` for another prefix.
+
+## Usage
+
+```sh
+velocity doctor                     # capability/environment report
+velocity inspect                    # CPU/memory/GPU topology + capabilities
+velocity status                     # current process/system snapshot
+velocity monitor --count 5          # live monitor (add --json for JSON lines)
+velocity --json report              # machine-readable JSON snapshot
+velocity cpu [--pid PID] [--perf-threads]  # per-thread CPU diagnostics, delays, migrations
+velocity memory [--pid PID]         # smaps_rollup, mappings, pressure, THP/NUMA
+velocity gpu                        # GPU detection + telemetry backends
+velocity frames <trace>             # frame-time/latency analysis (CSV/JSON)
+velocity benchmark --iterations 100 # internal collection overhead
+velocity benchmark --allocators     # isolated glibc/tcmalloc/jemalloc/mimalloc comparison
+velocity benchmark --compare-optimizations  # diagnostics vs low-overhead collection
+velocity benchmark --modes          # off vs diagnostics vs opt-in optimized overhead
+velocity profile list|show <name>
+velocity config show|validate
+```
+
+### Per-game launch (opt-in instrumentation)
+
+```sh
+velocity-launch --vulkan --opengl -- <game or %command%>
+# or diagnostics only:
+velocity-launch -- <command>
+```
+
+- Vulkan layer activation is explicit per process via `VK_INSTANCE_LAYERS`/`VK_LAYER_PATH`.
+- OpenGL preload requires `VELOCITY_GL_INSTRUMENT=1` and writes only when
+  `VELOCITY_GL_OUTPUT` is set. `velocity-launch` configures both safely.
+- Reports go to `~/.local/state/velocity-engine/runs/<timestamp>/`.
+- See `docs/COMPATIBILITY.md` for Steam/Proton/Wine/DXVK/VKD3D-Proton observability.
+
+### Benchmark harness
+
+```sh
+python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
+```
+
+## Implemented diagnostics
+
+- **CPU**: topology, utilization, load, cpufreq (when exposed), PSI (when available),
+  per-thread activity/migrations/run delay/context switches, optional perf software counters.
+- **Memory**: system RAM/swap/PSI/THP/NUMA; per-process PSS/RSS/shared/private/swap/THP
+  and mapping categories; allocator microbenchmark in isolated children.
+- **GPU**: DRM device/driver/backend detection; real sysfs metrics for i915/xe and amdgpu;
+  NVML via dlopen for NVIDIA; unavailable metrics explicitly marked.
+- **Vulkan layer**: loader negotiation/chaining, submission/present/acquire/swapchain/
+  semaphore/fence/pipeline/shader counters, fence/idle CPU wait timing, present interval stats.
+- **OpenGL**: opt-in GLX/EGL swap interval capture with bounded telemetry.
+- **Frame analysis**: P50/P90/P95/P99/P99.9, 1%/0.1% lows, separate submission/presentation/
+  GPU/waits only when present in trace.
+- **Optimizations (opt-in, reversible)**: low-overhead CPU collection and static query
+  caching. Default diagnostics profile leaves them off and makes no system changes.
+
+## Supported vs untested hardware
+
+| Area | Validated on this host | Pending (not claimed) |
+|---|---|---|
+| CPU x86_64 | Intel i5-1145G7 topology, utilization, run delay, perf self/thread SW counters | Other CPU architectures |
+| GPU telemetry | Intel i915 detection (no sysfs metrics exposed on host) | AMD amdgpu, NVIDIA NVML (fixture/fallback only) |
+| OpenGL | Real GLX + EGL Mesa apps under LD_PRELOAD | Real game titles |
+| Vulkan | Loader 1.4.370 + Intel ANV headless swapchain | AMD/NVIDIA Vulkan drivers, real game swapchains |
+| Compatibility | Proton env preservation with real Vulkan process | Proton + DXVK/VKD3D-Proton game title |
+
+## Runtime dependencies
+
+- Linux x86_64, glibc, libstdc++, libm, libgcc_s (no root required).
+- Optional and detected at runtime: Vulkan loader/driver, libdrm, GLX/EGL, NVML, Mesa.
+- Build requires CMake >= 3.20, Ninja, C++20 compiler, POSIX headers, libdl.
+- No license file is currently included; add the intended license before public redistribution.
+
+## Honest limitations (current)
+
+- GPU execution time, displayed-frame timing, and input-to-photon latency are not observed
+  and are never claimed.
+- Vulkan layer validated on Intel ANV only; AMD/NVIDIA hardware validation unavailable.
+- OpenGL preload validated with a fake GLX provider, not a real GLX/EGL app.
+- On the tested Intel host no i915 `gt/*`/`hwmon` telemetry exists; GPU metrics report unavailable.
+- No kernel modules, no clock/governor/affinity/scheduler changes, no allocator replacement,
+  no network telemetry.
+
+## Testing
+See `docs/TESTING.md` for evidence categories (unit/fixture/mock/real/packaging/perf)
+and pending hardware validation. CI: `.github/workflows/ci.yml`.
+Sanitizer runs use `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0` for LD_PRELOAD tests.
+
+See `KNOWN_ISSUES.md` for the full list.

@@ -1,0 +1,71 @@
+# Velocity Engine — Project Specification (Source of Truth)
+
+Modular, low-overhead Linux gaming diagnostics and optimization framework.
+
+## Goals
+- General-purpose Linux gaming performance analysis and safe, measurable optimization.
+- CPU utilization/scheduling/bottleneck diagnostics; memory allocation/pressure/paging analysis.
+- GPU telemetry and driver detection (Intel/AMD/NVIDIA; i915/xe, amdgpu, NVIDIA).
+- Vulkan and OpenGL instrumentation; CPU/GPU synchronization, frame-time and latency diagnostics.
+- Native Linux, Steam, Proton, Wine (DXVK/VKD3D-Proton) compatibility.
+- Low-overhead telemetry/benchmarking; optional reversible userspace optimizations.
+- Prioritize stable frametimes, low latency, compatibility, minimal overhead over max FPS.
+
+## Non-negotiable Rules
+- Diagnostics-only default; optimizations opt-in, independently configurable.
+- No FPS limiter, forced V-Sync, artificial delays, fake timing.
+- No blind clock/governor/affinity/scheduler manipulation; no automatic kernel/system-wide changes.
+- No global loader mods or library replacement; no unsafe API interception or anti-cheat bypass.
+- No kernel modules/patches; no automatic allocator replacement; no root requirement; no network telemetry by default.
+- No placebo tweaks or unsupported claims. Every optimization: purpose, compatibility, rollback, benchmark evidence.
+- Report limitations rather than faking functionality.
+
+## Portability
+Runtime capability detection. Modular backends: Intel/AMD/NVIDIA GPUs, i915/xe/amdgpu/NVIDIA drivers, ANV/RADV/NVIDIA Vulkan, GLX/EGL, native/Steam/Proton/Wine/DXVK/VKD3D-Proton. Multiple CPU architectures where APIs/toolchains permit. Missing capabilities must not break the framework.
+
+## Technology
+C11/C17 low-level interfaces; C++20 core; CMake + Ninja; Linux/POSIX; ELF/dynamic linking; Vulkan Loader/Layer APIs; GLX/EGL; optional libdrm/NVML. Minimal dependencies. Safe ownership, RAII, thread safety, bounded resources, explicit error handling, maintainable modules.
+
+## Architecture
+- `libvelocity.so` — Runtime: init/config, CPU/memory diagnostics, telemetry, optional native instrumentation, per-process, minimal overhead.
+- `libVkLayer_velocity.so` — Vulkan layer: loader negotiation, dispatch, instance/device lifecycle, queue submit/present instrumentation, acquire/fence/semaphore/pipeline diagnostics, safe chaining and lifetimes. Start observational.
+- OpenGL integration — optional GLX/EGL instrumentation, context/swap-call diagnostics, safe symbol resolution and recursion protection.
+- `velocity` CLI — `doctor`, `inspect`, `status`, `monitor`, `report`, `benchmark`, `profile list`, `profile show`, `config show`, `config validate`.
+- `velocity-monitor` — optional low-resource real-time monitoring.
+
+## Diagnostics
+- CPU: topology, utilization, per-thread activity, migrations, context switches, scheduling delays, CPU pressure (PSI), frequency, perf counters where permitted.
+- Memory: RSS, virtual memory, page faults, allocation activity where observable, pressure, NUMA, mappings, allocator contention, THP. Benchmark glibc malloc, jemalloc, mimalloc, tcmalloc where practical; never replace allocator automatically.
+- GPU: optional Intel/AMD/NVIDIA telemetry backends; only genuinely available metrics; clearly mark unavailable metrics; never fabricate values or manipulate clocks.
+- Frame-time/latency: intervals, P50/P90/P95/P99/P99.9, 1%/0.1% lows, CPU submission time, GPU execution time when reliably measurable, presentation duration, sync waits/stalls, scheduling/allocation delays. Distinguish CPU submission, GPU execution, presentation, displayed-frame timing, input-to-photon latency. Never claim unobservable metrics.
+
+## Instrumentation & Compatibility
+- ELF interposition / LD_PRELOAD only where justified. Safe `dlsym(RTLD_NEXT, ...)`, recursion protection, thread safety, correct resolution, bounded buffers, no blocking in rendering hooks, explicit per-process activation.
+- Document what Vulkan/OpenGL can and cannot observe for Proton/DirectX. Never patch/replace Proton/Wine/DXVK/VKD3D-Proton.
+
+## Optimization Engine
+Profiles: `diagnostics` (default), `balanced`, `low-latency`, `gaming`, `custom`. Initially optimize internal overhead/redundant queries/allocations/blocking/telemetry efficiency. No automatic system changes. Every optimization independently switchable, reversible, tested, benchmarked.
+
+## Benchmarking & Testing
+Compare: baseline app, diagnostics enabled, individual optional features. Measure CPU/memory overhead, instrumentation cost, reliability, frame-time impact where observable. Repeated controlled measurements; record sample counts, conditions, variance, limitations.
+Required tests: unit/integration, Vulkan layer smoke, OpenGL where available, LD_PRELOAD safety, thread-safety/stress, regression, install/removal. Hardware tests optional with fixtures. Never hide failures or present mocks as real implementations.
+
+## Configuration & Installation
+User paths: `~/.config/velocity-engine/`, `~/.local/state/velocity-engine/`, `~/.local/share/velocity-engine/`. Validated config, per-subsystem controls, GPU backend selection, telemetry settings, per-application profiles, output preferences. User-local install default. Build/install/uninstall/per-game/diagnostics/troubleshooting docs. Uninstall only installed files.
+
+## Workflow Phases
+1. Environment inspection and architecture.
+2. Build system, core library, configuration, logging, CLI, tests.
+3. CPU diagnostics.
+4. Memory diagnostics.
+5. Native runtime and ELF instrumentation.
+6. Vulkan layer.
+7. GPU backends.
+8. OpenGL and Proton compatibility.
+9. Frame-time and latency analysis.
+10. Opt-in optimization engine.
+11. CLI, monitoring, reports.
+12. Full validation and release preparation.
+
+## Definition of Done
+Implementation exists, builds, passes relevant tests, documents limitations, verified behavior.

@@ -1,0 +1,114 @@
+# Progress Log
+
+## Session 2 — Phase 11: Real-World Validation & Compatibility (complete)
+
+### Audit
+- Verified existing docs/code and 21 tests before changes.
+- Host: CachyOS x86_64, Intel i5-1145G7, Intel iGPU i915, Vulkan loader 1.4.370 + ANV,
+  real GLX/EGL (Mesa Iris Xe), Xvfb, glxgears, Steam + Proton Experimental installed.
+- No AMD/NVIDIA hardware; no real Proton game workload executed.
+
+### Implemented
+1. **Thread-level CPU perf**
+   - Optional per-thread `perf_event_open` counters (`ProcessCpuSampler(pid, per_thread_perf)`),
+     enabled via `velocity cpu --perf-threads`; permission/kernel failures reported as
+     `unavailable` reasons; process-wide counters unchanged.
+   - Tests: self multi-thread sampler, CLI smoke with `--perf-threads`.
+2. **Real OpenGL validation**
+   - `tests/glx_smoke.c` (real X11/GLX/Mesa) and `tests/egl_smoke.c` (real EGL pbuffer),
+     30 real swap calls each under `LD_PRELOAD=libvelocity.so`.
+   - Verified real symbol resolution (`dlsym(RTLD_NEXT)`), activation gate, recursion safety,
+     interval telemetry and output JSON.
+3. **Vulkan + Proton**
+   - `tests/vk_swapchain_smoke.cpp`: real headless Vulkan swapchain (`VK_EXT_headless_surface`
+     + `VK_KHR_swapchain`) exercising acquire/submit/present under the layer; validates layer
+     counters and present interval export.
+   - `tests/test_proton_env.sh`: preserves Proton/Wine env vars through `velocity-launch`
+     and runs real Vulkan smoke with Proton-like environment.
+   - Proton Experimental detected; DXVK/VKD3D are bundled but no real D3D game workload was
+     run. Direct3D call observation is not claimed.
+4. **CI and compatibility**
+   - `.github/workflows/ci.yml`: x86_64 Ubuntu 24.04 matrix GCC/Clang with `-Werror`, plus
+     ASan/UBSan job.
+   - Test labels (`unit`, `fixture`, `mock`, `real`, `graphics`, `vulkan`, `compat`,
+     `packaging`, `perf`) and `docs/TESTING.md` categorize evidence.
+   - Local ASan/UBSan build passes 28/28 with `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0`.
+5. **Packaging**
+   - `tests/test_install_lifecycle.sh`: clean install, reinstall/upgrade, uninstall; verifies
+     config/report preservation and manifest-only removal.
+   - Manually validated `scripts/install.sh` from scratch into a temp prefix.
+6. **Performance and stability**
+   - `velocity benchmark --modes` compares off (bare timer) vs diagnostics vs opt-in optimized
+     (mean/stddev/P50/P95/P99, RSS delta, first/last 10% drift).
+   - `scripts/benchmark.py --modes` aggregating repeated measurements.
+   - `tests/test_stability.sh`: 300-iteration mode benchmark + 40-sample monitor JSON validation.
+   - Recorded real Vulkan present-interval distribution and 3000-iteration stability run.
+
+### Verified (fresh)
+- Release build: success; 28/28 tests pass.
+- Strict `-Werror` build: success; 28/28 tests pass.
+- ASan/UBSan build: 28/28 tests pass (with sanitizer LD_PRELOAD env).
+- Real GLX/EGL/Vulkan/Proton-env tests pass on host hardware.
+- Benchmark and install/uninstall lifecycle results recorded in `BENCHMARK_RESULTS.md`.
+
+## Session 3 — Phase 12: Release Candidate (complete)
+
+### Audit findings and fixes
+- Preload GL/EGL: made activation state and all counters atomic; recursion guard now covers
+  the real driver call; added multithreaded preload test (4 threads x 200 swaps = 800).
+- Vulkan layer: queue map entries are removed on device destruction (prevents stale pointer
+  reuse after handle address reuse); documented multi-queue present-interval limitation.
+- CPU topology: physical cores keyed by (physical id, core id) instead of global core id.
+- Memory: bracket-prefixed mappings (`[anon:*]`) classified anonymous; NUMA online parsing
+  supports comma-separated ranges.
+- Monitor: signal flag is `volatile sig_atomic_t` (no non-signal-safe atomic in handler).
+- Config/trace inputs: regular-file checks and size limits (1 MiB config, 64 MiB trace);
+  NaN/infinite frame values rejected.
+- Packaging: Vulkan layer manifest uses relocatable relative library path; verified installed
+  layer loads via temp-prefix `VK_LAYER_PATH`. Installed binaries/libraries checked for
+  absence of RPATH/RUNPATH. Test scripts use active build directory, not hardcoded `build/`.
+- LSan evaluation: core/CLI tests pass with `detect_leaks=1`; Vulkan smoke tests fail only
+  due to a 184-byte leak in third-party `libVkLayer_pacer.so`. CI has a scoped LSan step and
+  does not present `detect_leaks=0` runs as full leak validation.
+- Release metadata: version 0.2.0-rc1, CHANGELOG.md, RELEASE_NOTES.md.
+- CI expanded: GCC/Clang `-Werror`, ASan/UBSan, scoped LSan, Debian/Ubuntu/Fedora container
+  build matrix.
+
+### Verification
+- Release build: 28/28 tests pass.
+- Strict `-Werror`: 28/28 tests pass.
+- ASan/UBSan: 28/28 tests pass (preload-safe env); LSan core/CLI: 25/25 selected tests pass.
+- Installed layer manifest smoke test passed (temp-prefix install; real Vulkan).
+- Real GLX, EGL, Vulkan headless swapchain, Proton env tests pass on host hardware.
+
+### Decision
+RELEASE CANDIDATE READY for x86_64 Linux on validated Intel/Mesa/ANV environment.
+Pending validations (not blockers for RC scope, explicitly unclaimed): AMD/NVIDIA hardware,
+real Proton+DXVK/VKD3D-Proton game title, non-x86_64 architectures.
+
+## Session 4 — Phase 13: Release & Distribution (complete)
+- Audited workspace: no secrets/personal paths; added `.gitignore`; initialized local Git repo
+  without commit/push.
+- Created reproducible `scripts/make_release.sh`.
+- Built release packages:
+  - `dist/velocity-engine-0.2.0-rc1-source.tar.gz`
+  - `dist/velocity-engine-0.2.0-rc1-linux-x86_64.tar.gz`
+  - `dist/SHA256SUMS` (sizes and checksums recorded in `RELEASE_CHECKLIST.md`).
+- Clean-extract source archive verification: Release, strict `-Werror`, ASan/UBSan all 28/28 pass.
+- Binary package verification: extraction, CLI commands, Vulkan layer via relative manifest,
+  launcher with real Vulkan smoke, 31-file package manifest, uninstall simulation passed.
+- Fixed `velocity-launch` installed/out-of-tree artifact discovery (`VELOCITY_ROOT` documented).
+- Finalized README, CHANGELOG, RELEASE_NOTES, RELEASE_CHECKLIST; staged source for commit
+  (no commit or push performed).
+
+### Phase 13 decision
+DISTRIBUTION READY for validated x86_64 Linux environment.
+
+## Session 5 — Pre-Git final audit
+- Verified staged files, whitespace (`git diff --cached --check`), no build/temp artifacts,
+  no personal paths or secrets, and `dist/` not staged.
+- Fixed documentation inconsistencies (README hardware/dependency sections, phase status,
+  stale package checksum references removed from PROGRESS).
+- Rebuilt release packages after documentation finalization so the source archive matches
+  the staged source tree (RELEASE_CHECKLIST excluded from source archive by design) and
+  refreshed its recorded checksums.
