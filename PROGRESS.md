@@ -387,6 +387,7 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
     TLS-cached headers); schema fields false/0 and full-slab reclamation measured instead.
 - Remaining limitations: velocity still slower than jemalloc/tcmalloc-minimal single-thread
   and in cross-thread-free contention; partial-slab decommit not implemented; TSan CI and shim
-  CI jobs must be verified on remote push; benchmark is synthetic non-isolated single-host
+  CI jobs verified on Phase 17 commit `2ceb6c6` (run `52552184869`: 8/8 jobs passed);
+  benchmark is synthetic non-isolated single-host
   microbenchmark (16T oversubscribed, glibc inv 1 variance) with timer overhead included; no
   game/application performance claim.

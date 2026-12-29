@@ -29,10 +29,11 @@
 - Release: https://github.com/sptw4488/velocity-engine/releases/tag/v0.2.0-rc2
   (pre-release with source archive, linux-x86_64 archive, SHA256SUMS).
 - CI: GitHub Actions workflow `.github/workflows/ci.yml`.
+  - Run `52552184869` on Phase 17 commit `2ceb6c6` passed 8/8 jobs (including new
+    `allocator-tsan` Clang TSan anchored `^(alloc_unit|alloc_bench_smoke)$` and
+    `memory-shim` opt-in shim build + 37 tests jobs).
   - Run `52542909472` on commit `e23b2ac` passed 6/6 jobs (GCC/Clang, ASan/UBSan+LSan,
-    Debian/Ubuntu/Fedora). Phase 17 adds `allocator-tsan` (Clang TSan, anchored
-    `^(alloc_unit|alloc_bench_smoke)$`)
-    and `memory-shim` (opt-in shim build + 37 tests) jobs; verify them on the pushed commit.
+    Debian/Ubuntu/Fedora).
   - Run `52389917309` on `main` failed only in the sanitizer job's LSan step: `real_gl_preload`
     exited 5 because `tests/test_real_gl.sh` used a `VAR=... shell_function` prefix; under dash
     that exported `LD_PRELOAD` into `xvfb-run` and its cleanup tools.
@@ -95,8 +96,6 @@ ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0 ctest --test-dir build-asan
   `test_install_lifecycle.sh`, `test_stability.sh`, CI workflow in `.github/workflows/ci.yml`.
 
 ## Next Steps (if continuing)
-- Verify remote CI (including new `allocator-tsan` and `memory-shim` jobs) on the Phase 17
-  commit/push.
 - Velocity Memory still trails jemalloc/tcmalloc-minimal in raw single-thread latency and
   throughput and in cross-thread-free contention; Phase 17's schema v4 contention results
   and partial-slab `madvise` safety rationale are recorded in `BENCHMARK_RESULTS.md` /

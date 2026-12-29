@@ -47,7 +47,8 @@ ctest --test-dir build -L allocator
   passed and `ctest -R '^(alloc_unit|alloc_bench_smoke)$'` 2/2; opt-in shim build 37/37 with
   `shim selftest PASS (blocks_checked=185 errors=0)` repeated 5x.
 - CI adds `allocator-tsan` (Clang TSan, anchored allocator tests) and `memory-shim` (opt-in
-  shim build + full CTest) jobs; run them on the pushed commit to verify remote execution.
+  shim build + full CTest) jobs; verified on Phase 17 commit `2ceb6c6` (run `52552184869`,
+  8/8 jobs passed including both new jobs).
 
 ## Phase 16 isolated memory evaluation validation notes
 - Config/CLI tests: `test_core.cpp` covers default-disabled, wrong-section rejection, boolean
