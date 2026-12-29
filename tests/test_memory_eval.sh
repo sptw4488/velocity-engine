@@ -23,8 +23,9 @@ grep -q '"process_allocator_replaced": false' "$OUT/status.out"
 grep -q '"ok": true' "$OUT/run.out"
 grep -q '"allocator": "velocity"' "$OUT/run.out"
 grep -q '"verify_ok": true' "$OUT/run.out"
-grep -q '"schema_version": 3' "$OUT/run.out"
+grep -q '"schema_version": 4' "$OUT/run.out"
 grep -q '"scaling"' "$OUT/run.out"
+grep -q '"contention"' "$OUT/run.out"
 
 # 3) CLI override explicitly disables Velocity Memory for this invocation.
 set +e

@@ -122,3 +122,34 @@ seeds; `allocator_calls_per_sec`, `logical_ops_per_sec`, `elapsed_ns`,
 fresh child per allocator; jemalloc uses validated isolated preload, tcmalloc/mimalloc use
 helper dlopen, velocity runs directly against its C ABI in the child, and results remain
 single-host microbenchmarks without game-performance claims.
+
+## TD-021 Phase 17 allocator hot-path redesign
+Profiling showed shared global `g_stats` atomic RMWs on every allocation/free, TLS cache
+spin-lock traffic, per-class mutex acquisition on cache miss/overflow, immutable header
+rewrites on free, and `pthread_once` on every call. Phase 17 moves counters/bytes gauges
+into per-thread TLS state and folds them on snapshot/stats/reset/thread exit; keeps relaxed
+per-op TLS updates single-writer; adds a registered fast path in `ensure_ready()`; makes
+`vel_hdr.magic` and `requested` atomic for TSan-clean snapshot/verify reads while leaving
+immutable small-block fields alone; uses 64-byte-padded per-class mutexes, cache-aligned TLS
+state and O(1) `class_for_size`. The per-cache spin lock is retained because verification
+freezes all caches under lock order class locks ascending -> registry -> cache locks; removing
+it or switching to lock-free caches requires redesigning verification and changed documented
+cache semantics, which was rejected for Phase 17. Batch refill/flush and flush-on-overflow
+were also rejected because existing tests encode single-block cache cap-16 ownership/flush
+semantics. Partial-slab page `madvise` decommit is rejected as unsafe with the current
+layout: slab descriptors are embedded at mapping bases, free-list links live in freed block
+payloads, blocks may straddle pages, and TLS-cached blocks must remain readable for
+magic/ownership verification. Only fully idle slabs are `munmap`ed in O(1); benchmark schema
+v4 reports `partial_decommit_supported=false`/`partial_decommit_bytes=0` and measures
+full-slab reclamation/RSS return instead.
+
+## TD-022 Isolated benchmark schema v4 (contention + scaling efficiency)
+`velocity-allocator-bench` schema v4 keeps all schema v3 measured/scaling fields and adds
+`scaling_efficiency` (`scaling_vs_1_thread / threads`), a deterministic `contention` array
+with `hot_small_class` (all worker threads allocate/free the same 64-byte class) and
+`cross_thread_free` (64-slot SPSC ring handing blocks to the next worker for cross-thread
+frees), and reclamation fields documenting partial-decommit support/bytes. Default
+`--threads` is `1,2,4,8` in both helper and `memory-eval` CLI; 16+ threads remain accepted
+(up to 32, max 8 entries) for oversubscription checks. `memory-eval` passes the helper JSON
+through unchanged in one sanitized child per allocator, so the schema bump is additive and
+the parent process allocator/environment contract is unchanged.

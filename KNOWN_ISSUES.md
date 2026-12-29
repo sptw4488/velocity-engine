@@ -42,18 +42,33 @@
 - Slabs are reclaimed via `munmap` only when completely idle: no live allocations, no
   TLS-cached references, and the global free list holds every block. Reclamation requires a
   thread-cache flush (`velocity_alloc_flush_thread_cache`) or thread exit for caches holding
-  references; partially used slabs stay mapped and no partial-slab `madvise` decommit is
-  implemented. Large mappings are unmapped on free, but shrinking a large realloc in place
+  references; partially used slabs stay mapped. Partial-slab page `madvise` decommit was
+  evaluated in Phase 17 and deliberately not implemented: slab descriptors are embedded at
+  the mapping base, free-list links live in freed block payloads, blocks may straddle pages,
+  and TLS-cached blocks must stay readable for magic/ownership verification; decommitting any
+  page containing live, free-list, metadata or cached blocks would corrupt state or break
+  verification. Schema v4 reports `partial_decommit_supported=false` and
+  `partial_decommit_bytes=0`; full-slab reclamation returns per-run RSS to baseline in
+  benchmark runs. Large mappings are unmapped on free, but shrinking a large realloc in place
   does not release tail pages.
 - Snapshot/verification APIs inspect allocator-owned metadata while holding class/registry/cache
   locks. Current gauges can be momentarily approximate under concurrent mutation; snapshot and
   verification do not safely validate arbitrary/unmapped pointers, and verification does not
   detect memory corruption outside allocator metadata. Very large slab counts make snapshot/
   verify O(total blocks) and they should be treated as diagnostic tools, not hot-path calls.
-- Per-thread caches use a spin lock and per-slab/free-list state uses one mutex per size class;
-  this adds cost relative to a lock-free TLS fast path, and raw latency remains slower than
-  optimized production allocators (tcmalloc/jemalloc) on the host. Hot-path tuning removed
-  redundant global atomics but no claim of allocator superiority is made.
+- Per-thread caches use a spin lock and per-slab/free-list state uses one padded mutex per
+  size class; this adds cost relative to a lock-free TLS fast path, and raw latency/throughput
+  remains slower than optimized production allocators (jemalloc/tcmalloc-minimal) on the host.
+  Phase 17 removed shared per-op statistics atomics, made `ensure_ready()`/class mapping fast
+  and kept immutable headers untouched; single-thread throughput improved from 14.57M to
+  27.08M logical ops/s and 8T scaling from 0.78x to 3.02x (inv 1), with contention and
+  repeatability results in `BENCHMARK_RESULTS.md`. Per-thread stats are folded on
+  snapshot/stats/reset/thread exit and live gauges remain momentarily approximate under
+  concurrent mutation. No claim of allocator superiority or game performance is made.
+- Cross-thread-free contention remains weak (schema v4 `cross_thread_free` stayed below 1T
+  at 8T); hot small-class contention scales sublinearly due to shared size-class/cache
+  ownership. Benchmark contention results include harness ring atomics and `sched_yield`
+  waits.
 - `velocity_alloc_usable_size()` returns requested bytes for over-aligned allocations (and
   reports raw backing in snapshot usable bytes); `realloc` preserves alignment when grown.
 - Double-free/invalid-free detection relies on header magic; it is not a substitute for
@@ -74,9 +89,14 @@
   through hidden non-interposed paths and free through interposed paths (or vice versa);
   the shim is not a general malloc replacement and must not be injected into normal games.
 - Isolated `memory-eval` benchmarks are synthetic single-host microbenchmarks with timer
-  overhead and ambient load; velocity multithread scaling (1.23x at 4 threads on the host)
-  and raw latency remain behind production allocators. No game/application performance
-  claim is made.
+  overhead and ambient load; Phase 17 velocity scaling is 2.35–2.70x at 4T and 2.83–3.02x at
+  8T across two invocations, but raw latency/throughput still trails jemalloc/tcmalloc-minimal
+  and cross-thread-free contention remains weak. The 16-thread point is oversubscribed on
+  this 4C/8T host and noisy. No game/application performance claim is made.
+- Allocator TSan coverage is limited to `alloc_unit` + `alloc_bench_smoke` under the
+  `VELOCITY_ENABLE_TSAN=ON` Clang build (and the CI `allocator-tsan` job); other tests are
+  not run under TSan. The opt-in shim CI job runs the 37-test shim build; the shim remains
+  experimental, uninstalled and never auto-injected.
 
 ## Platform behavior
 - PSI (`/proc/pressure/*`) unavailable on the host; reported unavailable.

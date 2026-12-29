@@ -954,7 +954,7 @@ int command_memory_eval(const Options& opts, const Config& cfg,
         opts.eval_timeout > 0 ? opts.eval_timeout : 120;
     if (timeout_seconds < 1) timeout_seconds = 1;
     if (timeout_seconds > 3600) timeout_seconds = 3600;
-    std::string threads_arg = "1,2,4";
+    std::string threads_arg = "1,2,4,8";
     if (!opts.eval_threads.empty()) {
         std::vector<std::string> parsed_threads;
         size_t pos = 0;

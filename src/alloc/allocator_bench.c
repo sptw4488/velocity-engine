@@ -13,11 +13,11 @@
  *                               operations/10); 0 disables)
  *   --runs N                    repeated measured runs (default 3, 1..20)
  *   --threads LIST              comma-separated thread counts for the
- *                               multithread scaling phase (default 1,2,4;
- *                               each 1..32, max 8 entries)
+ *                               multithread scaling and contention phases
+ *                               (default 1,2,4,8; each 1..32, max 8 entries)
  *   --probe                     tiny load/use probe used by isolated parent
  *                               orchestration; prints JSON when --json
- *   --json                      machine-readable (schema_version 3) output
+ *   --json                      machine-readable (schema_version 4) output
  *
  * Workloads are deterministic (fixed seeds and schedule) so runs and
  * allocators see the same sizes/sequence. Latency samples include the
@@ -27,7 +27,10 @@
  * This is a non-isolated host microbenchmark, not a claim of application or
  * game frame-time gains. Fragmentation/RSS runs first in each run; velocity-
  * specific snapshot reclamation metrics are captured before, at peak, and
- * after freeing with a thread-cache flush. Prefer separate processes per
+ * after freeing with a thread-cache flush. The scaling phase reports both
+ * scaling_vs_1_thread and per-thread scaling_efficiency; the contention phase
+ * runs deterministic hot_small_class and cross_thread_free (SPSC ring handoff)
+ * workloads at each requested thread count. Prefer separate processes per
  * allocator for isolated comparison (comma-separated mode shares one process
  * and therefore prior retained heap state). VmHWM peak_rss_kb fields are
  * process-lifetime high-water marks; rss_at_peak/after_free are per-run RSS.
@@ -45,6 +48,8 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stddef.h>
@@ -61,7 +66,7 @@
 #define BENCH_MAX_RUNS 20
 #define BENCH_MAX_ALLOCATORS 8
 #define BENCH_WORKLOAD_VERSION 1u
-#define BENCH_SCHEMA_VERSION 3u
+#define BENCH_SCHEMA_VERSION 4u
 #define BENCH_MAX_LIVE 512
 #define BENCH_SIZE_MIN 16u
 #define BENCH_SIZE_SPAN 4081u /* sizes 16..4096 inclusive */
@@ -71,6 +76,8 @@
 #define BENCH_TIMER_SAMPLES 1000
 #define BENCH_MAX_THREAD_MODES 8
 #define BENCH_MAX_THREADS 32
+#define BENCH_CONTENTION_RING_CAP 64u
+#define BENCH_CONTENTION_WORKLOADS 2u
 
 typedef struct alloc_ops {
     const char* name;
@@ -619,7 +626,20 @@ typedef struct scaling_summary {
     double logical_ops_per_sec;
     double allocator_calls_per_sec;
     double scaling_vs_1_thread;
+    double scaling_efficiency;
 } scaling_summary;
+
+typedef struct contention_summary {
+    int threads;
+    char workload[32];
+    long operations_per_thread;
+    uint64_t total_allocator_calls;
+    uint64_t elapsed_ns;
+    double logical_ops_per_sec;
+    double allocator_calls_per_sec;
+    double scaling_vs_1_thread;
+    double scaling_efficiency;
+} contention_summary;
 
 typedef struct run_result {
     latency_summary timer_l;
@@ -646,6 +666,8 @@ typedef struct result_set {
     int thread_counts[BENCH_MAX_THREAD_MODES];
     int thread_count;
     scaling_summary scaling[BENCH_MAX_THREAD_MODES];
+    contention_summary contention[BENCH_CONTENTION_WORKLOADS]
+                                 [BENCH_MAX_THREAD_MODES];
 } result_set;
 
 static latency_summary median_latency_summary(const run_result* runs, int n,
@@ -818,6 +840,9 @@ static void summarize_run(const result_set* rs, run_result* out) {
 static int execute_scaling(const loaded_alloc* alloc, long operations,
                            const int* thread_counts, int thread_count,
                            result_set* rs);
+static int execute_contention(const loaded_alloc* alloc, long operations,
+                              const int* thread_counts, int thread_count,
+                              result_set* rs);
 
 static int execute_runs(const loaded_alloc* alloc, long operations,
                         long frag_blocks, long warmup_operations, int runs,
@@ -931,6 +956,10 @@ static int execute_runs(const loaded_alloc* alloc, long operations,
     summarize_run(rs, &rs->summary);
     if (!execute_scaling(alloc, operations, rs->thread_counts,
                          rs->thread_count, rs)) {
+        return 0;
+    }
+    if (!execute_contention(alloc, operations, rs->thread_counts,
+                            rs->thread_count, rs)) {
         return 0;
     }
     return 1;
@@ -1077,6 +1106,268 @@ static int execute_scaling(const loaded_alloc* alloc, long operations,
         } else {
             rs->scaling[m].scaling_vs_1_thread = 0.0;
         }
+        rs->scaling[m].scaling_efficiency =
+            rs->scaling[m].threads > 0
+                ? rs->scaling[m].scaling_vs_1_thread /
+                      (double)rs->scaling[m].threads
+                : 0.0;
+    }
+    return 1;
+}
+
+typedef struct contention_ring {
+    struct block slots[BENCH_CONTENTION_RING_CAP];
+    _Atomic uint64_t head;
+    _Atomic uint64_t tail;
+    unsigned char pad[48];
+} contention_ring;
+
+typedef struct contention_worker_arg {
+    const alloc_ops* ops;
+    long operations;
+    uint64_t seed;
+    int id;
+    int threads;
+    int mode; /* 0: hot_small_class, 1: cross_thread_free */
+    contention_ring* rings;
+    scaling_gate* gate;
+    uint64_t calls;
+    int ok;
+} contention_worker_arg;
+
+static void contention_consume_one(contention_worker_arg* w,
+                                   contention_ring* in, uint64_t* consumed) {
+    uint64_t head = atomic_load_explicit(&in->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(&in->tail, memory_order_relaxed);
+    if (tail >= head) return;
+    struct block b = in->slots[tail & (BENCH_CONTENTION_RING_CAP - 1u)];
+    if (b.ptr) {
+        unsigned char* p = (unsigned char*)b.ptr;
+        if (p[0] != 0xC3 || p[b.size - 1u] != 0x3C) w->ok = 0;
+        atomic_store_explicit(&in->tail, tail + 1u, memory_order_release);
+        w->ops->free_fn(b.ptr);
+        ++w->calls;
+    } else {
+        atomic_store_explicit(&in->tail, tail + 1u, memory_order_release);
+    }
+    ++(*consumed);
+}
+
+static void* contention_worker(void* arg) {
+    contention_worker_arg* w = (contention_worker_arg*)arg;
+    w->ok = 1;
+    w->calls = 0u;
+    if (w->gate) {
+        pthread_mutex_lock(&w->gate->mu);
+        while (!w->gate->start) {
+            pthread_cond_wait(&w->gate->cv, &w->gate->mu);
+        }
+        pthread_mutex_unlock(&w->gate->mu);
+    }
+    uint64_t state = w->seed;
+    if (w->mode == 0) {
+        for (long i = 0; i < w->operations; ++i) {
+            uint64_t r = next_rand(&state);
+            unsigned char* p = (unsigned char*)w->ops->malloc_fn(64u);
+            if (!p) {
+                w->ok = 0;
+                break;
+            }
+            p[0] = (unsigned char)(r & 0xFFu);
+            p[63] = (unsigned char)((r >> 8) & 0xFFu);
+            if (p[0] != (unsigned char)(r & 0xFFu) ||
+                p[63] != (unsigned char)((r >> 8) & 0xFFu)) {
+                w->ok = 0;
+            }
+            w->ops->free_fn(p);
+            w->calls += 2u;
+        }
+        return NULL;
+    }
+
+    int nt = w->threads > 0 ? w->threads : 1;
+    contention_ring* out = &w->rings[(w->id + 1) % nt];
+    contention_ring* in = &w->rings[w->id];
+    long produced = 0;
+    uint64_t consumed = 0u;
+    while (produced < w->operations) {
+        uint64_t head =
+            atomic_load_explicit(&out->head, memory_order_relaxed);
+        uint64_t tail =
+            atomic_load_explicit(&out->tail, memory_order_acquire);
+        int produced_one = 0;
+        if (head - tail < BENCH_CONTENTION_RING_CAP) {
+            uint64_t r = next_rand(&state);
+            size_t size = 16u + (size_t)(r % 497u);
+            unsigned char* p = (unsigned char*)w->ops->malloc_fn(size);
+            if (p) {
+                p[0] = 0xC3;
+                p[size - 1u] = 0x3C;
+            } else {
+                w->ok = 0;
+            }
+            out->slots[head & (BENCH_CONTENTION_RING_CAP - 1u)].ptr = p;
+            out->slots[head & (BENCH_CONTENTION_RING_CAP - 1u)].size = size;
+            atomic_store_explicit(&out->head, head + 1u,
+                                  memory_order_release);
+            ++produced;
+            ++w->calls;
+            produced_one = 1;
+        }
+        uint64_t in_head =
+            atomic_load_explicit(&in->head, memory_order_acquire);
+        uint64_t in_tail =
+            atomic_load_explicit(&in->tail, memory_order_relaxed);
+        if (in_tail < in_head) {
+            contention_consume_one(w, in, &consumed);
+        } else if (!produced_one) {
+            sched_yield();
+        }
+    }
+    while (consumed < (uint64_t)w->operations) {
+        uint64_t in_head =
+            atomic_load_explicit(&in->head, memory_order_acquire);
+        uint64_t in_tail =
+            atomic_load_explicit(&in->tail, memory_order_relaxed);
+        if (in_tail < in_head) {
+            contention_consume_one(w, in, &consumed);
+        } else {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static int execute_contention(const loaded_alloc* alloc, long operations,
+                              const int* thread_counts, int thread_count,
+                              result_set* rs) {
+    static const char* const names[BENCH_CONTENTION_WORKLOADS] = {
+        "hot_small_class", "cross_thread_free"};
+    for (unsigned mode = 0; mode < BENCH_CONTENTION_WORKLOADS; ++mode) {
+        for (int m = 0; m < thread_count; ++m) {
+            int nt = thread_counts[m];
+            if (nt < 1) nt = 1;
+            if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+            pthread_t* tids =
+                (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+            contention_worker_arg* args =
+                (contention_worker_arg*)calloc(
+                    (size_t)nt, sizeof(contention_worker_arg));
+            contention_ring* rings =
+                (contention_ring*)calloc((size_t)nt,
+                                         sizeof(contention_ring));
+            if (!tids || !args || !rings) {
+                free(tids);
+                free(args);
+                free(rings);
+                fprintf(stderr, "out of memory for contention phase\n");
+                return 0;
+            }
+            scaling_gate gate;
+            int gate_ok = pthread_mutex_init(&gate.mu, NULL) == 0;
+            if (gate_ok) {
+                gate_ok = pthread_cond_init(&gate.cv, NULL) == 0;
+                if (!gate_ok) pthread_mutex_destroy(&gate.mu);
+            }
+            gate.start = 0;
+            if (!gate_ok) {
+                free(tids);
+                free(args);
+                free(rings);
+                fprintf(stderr, "contention phase sync init failed\n");
+                return 0;
+            }
+            for (int t = 0; t < nt; ++t) {
+                args[t].ops = &alloc->ops;
+                args[t].operations = operations;
+                uint64_t seed = BENCH_WORKLOAD_SEED ^
+                                (0xd1b54a32d192ed03ULL *
+                                 (uint64_t)(t + 1)) ^
+                                ((uint64_t)mode << 32);
+                if (seed == 0u) seed = 1u;
+                args[t].seed = seed;
+                args[t].id = t;
+                args[t].threads = nt;
+                args[t].mode = (int)mode;
+                args[t].rings = rings;
+                args[t].gate = &gate;
+            }
+            int created = 0;
+            int create_failed = 0;
+            for (int t = 0; t < nt; ++t) {
+                if (pthread_create(&tids[t], NULL, contention_worker,
+                                   &args[t]) != 0) {
+                    create_failed = 1;
+                    break;
+                }
+                ++created;
+            }
+            uint64_t t0 = now_ns();
+            pthread_mutex_lock(&gate.mu);
+            gate.start = 1;
+            pthread_cond_broadcast(&gate.cv);
+            pthread_mutex_unlock(&gate.mu);
+            for (int t = 0; t < created; ++t) {
+                (void)pthread_join(tids[t], NULL);
+            }
+            uint64_t t1 = now_ns();
+            pthread_cond_destroy(&gate.cv);
+            pthread_mutex_destroy(&gate.mu);
+            if (create_failed) {
+                free(tids);
+                free(args);
+                free(rings);
+                fprintf(stderr, "contention phase thread creation failed\n");
+                return 0;
+            }
+            uint64_t calls = 0u;
+            int all_ok = 1;
+            for (int t = 0; t < nt; ++t) {
+                calls += args[t].calls;
+                if (!args[t].ok) all_ok = 0;
+            }
+            free(tids);
+            free(args);
+            free(rings);
+            if (!all_ok) {
+                fprintf(stderr,
+                        "contention phase workload failed (%s)\n",
+                        names[mode]);
+                return 0;
+            }
+            contention_summary* c = &rs->contention[mode][m];
+            memset(c, 0, sizeof(*c));
+            c->threads = nt;
+            (void)snprintf(c->workload, sizeof(c->workload), "%s",
+                           names[mode]);
+            c->operations_per_thread = operations;
+            c->total_allocator_calls = calls;
+            c->elapsed_ns = t1 - t0;
+            double elapsed_s = (double)(t1 - t0) / 1000000000.0;
+            double logical_ops = (double)operations * (double)nt;
+            c->logical_ops_per_sec =
+                elapsed_s > 0.0 ? logical_ops / elapsed_s : 0.0;
+            c->allocator_calls_per_sec =
+                elapsed_s > 0.0 ? (double)calls / elapsed_s : 0.0;
+        }
+        double baseline = 0.0;
+        for (int m = 0; m < thread_count; ++m) {
+            if (rs->contention[mode][m].threads == 1) {
+                baseline = rs->contention[mode][m].allocator_calls_per_sec;
+                break;
+            }
+        }
+        for (int m = 0; m < thread_count; ++m) {
+            contention_summary* c = &rs->contention[mode][m];
+            if (baseline > 0.0) {
+                c->scaling_vs_1_thread =
+                    c->allocator_calls_per_sec / baseline;
+            }
+            c->scaling_efficiency =
+                c->threads > 0
+                    ? c->scaling_vs_1_thread / (double)c->threads
+                    : 0.0;
+        }
     }
     return 1;
 }
@@ -1146,7 +1437,9 @@ static void print_fragmentation_json(const frag_summary* f) {
 
 static void print_reclamation_json(const frag_summary* f) {
     if (!f->has_velocity) {
-        printf("{\"supported\": false}");
+        printf("{\"supported\": false"
+               ", \"partial_decommit_supported\": false"
+               ", \"partial_decommit_bytes\": 0}");
         return;
     }
     printf("{\"supported\": true"
@@ -1167,7 +1460,9 @@ static void print_reclamation_json(const frag_summary* f) {
            ", \"mapped_bytes_after_free\": %" PRIu64
            ", \"retained_bytes_after_free\": %" PRIu64
            ", \"slab_reclamation_ratio\": %.6f"
-           ", \"slab_retention_ratio\": %.6f}",
+           ", \"slab_retention_ratio\": %.6f"
+           ", \"partial_decommit_supported\": false"
+           ", \"partial_decommit_bytes\": 0}",
            f->slabs_before, f->slabs_at_peak, f->slabs_after_free,
            f->slab_bytes_before, f->slab_bytes_at_peak,
            f->slab_bytes_after_free, f->slab_bytes_allocated,
@@ -1316,12 +1611,38 @@ static void print_result_json(const result_set* rs) {
                ", \"elapsed_ns\": %" PRIu64
                ", \"logical_ops_per_sec\": %.3f"
                ", \"allocator_calls_per_sec\": %.3f"
-               ", \"scaling_vs_1_thread\": %.6f}%s\n",
+               ", \"scaling_vs_1_thread\": %.6f"
+               ", \"scaling_efficiency\": %.6f}%s\n",
                sc->threads, sc->operations_per_thread,
                sc->total_allocator_calls, sc->elapsed_ns,
                sc->logical_ops_per_sec, sc->allocator_calls_per_sec,
-               sc->scaling_vs_1_thread,
+               sc->scaling_vs_1_thread, sc->scaling_efficiency,
                i + 1 < rs->thread_count ? "," : "");
+    }
+    printf("  ],\n");
+    printf("  \"contention\": [\n");
+    {
+        int total_entries = (int)BENCH_CONTENTION_WORKLOADS * rs->thread_count;
+        int entry = 0;
+        for (unsigned mode = 0; mode < BENCH_CONTENTION_WORKLOADS; ++mode) {
+            for (int i = 0; i < rs->thread_count; ++i) {
+                const contention_summary* c = &rs->contention[mode][i];
+                printf("    {\"workload\": ");
+                print_json_string(c->workload);
+                printf(", \"threads\": %d, \"operations_per_thread\": %ld"
+                       ", \"total_allocator_calls\": %" PRIu64
+                       ", \"elapsed_ns\": %" PRIu64
+                       ", \"logical_ops_per_sec\": %.3f"
+                       ", \"allocator_calls_per_sec\": %.3f"
+                       ", \"scaling_vs_1_thread\": %.6f"
+                       ", \"scaling_efficiency\": %.6f}%s\n",
+                       c->threads, c->operations_per_thread,
+                       c->total_allocator_calls, c->elapsed_ns,
+                       c->logical_ops_per_sec, c->allocator_calls_per_sec,
+                       c->scaling_vs_1_thread, c->scaling_efficiency,
+                       ++entry < total_entries ? "," : "");
+            }
+        }
     }
     printf("  ],\n");
     printf("  \"runs\": [\n");
@@ -1447,11 +1768,24 @@ static void print_result_human(const result_set* rs) {
     for (int i = 0; i < rs->thread_count; ++i) {
         const scaling_summary* sc = &rs->scaling[i];
         printf(" [threads=%d allocator_calls_per_sec=%.2f "
-               "logical_ops_per_sec=%.2f scaling_vs_1=%.4f]",
+               "logical_ops_per_sec=%.2f scaling_vs_1=%.4f "
+               "efficiency=%.4f]",
                sc->threads, sc->allocator_calls_per_sec,
-               sc->logical_ops_per_sec, sc->scaling_vs_1_thread);
+               sc->logical_ops_per_sec, sc->scaling_vs_1_thread,
+               sc->scaling_efficiency);
     }
     printf("\n");
+    for (unsigned mode = 0; mode < BENCH_CONTENTION_WORKLOADS; ++mode) {
+        printf("  contention[%s]:", rs->contention[mode][0].workload);
+        for (int i = 0; i < rs->thread_count; ++i) {
+            const contention_summary* c = &rs->contention[mode][i];
+            printf(" [threads=%d allocator_calls_per_sec=%.2f "
+                   "scaling_vs_1=%.4f efficiency=%.4f]",
+                   c->threads, c->allocator_calls_per_sec,
+                   c->scaling_vs_1_thread, c->scaling_efficiency);
+        }
+        printf("\n");
+    }
 }
 
 static int prepare_allocator(const char* name, loaded_alloc* out) {
@@ -1534,7 +1868,7 @@ int main(int argc, char** argv) {
     int runs = 3;
     int json = 0;
     int probe = 0;
-    const char* threads_arg = "1,2,4";
+    const char* threads_arg = "1,2,4,8";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--allocator") == 0 && i + 1 < argc) {
             allocator_arg = argv[++i];

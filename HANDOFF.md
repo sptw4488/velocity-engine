@@ -1,19 +1,25 @@
 # Handoff
 
 ## Current State
-- Phases 0–13 complete; Phase 14 prototype, Phase 15 (Velocity Memory hardening) and
-  Phase 16 (Isolated Memory Evaluation) delivered.
+- Phases 0–13 complete; Phase 14 prototype, Phase 15 (Velocity Memory hardening),
+  Phase 16 (Isolated Memory Evaluation) and Phase 17 (Velocity Memory performance)
+  delivered.
 - Release candidate version: 0.2.0-rc2. Distribution artifacts built and verified in `dist/`
   (see `RELEASE_CHECKLIST.md`, `dist/SHA256SUMS`).
 - Repository published on GitHub; `main` includes Session 8 URL updates, Session 9 CI fix,
-  Session 10 Velocity Memory prototype, Session 11 hardening, and Session 12 isolated memory
-  evaluation (check `git log -1` for the current commit).
+  Session 10 Velocity Memory prototype, Session 11 hardening, Session 12 isolated memory
+  evaluation, and Session 13 Phase 17 performance work (check `git log -1` for the current
+  commit).
 - Release, strict `-Werror`, GCC/Clang and ASan/UBSan: 36/36 tests pass. Scoped LSan core/CLI:
-  33/33 pass. Opt-in shim build: 37/37 (experimental, never installed/auto-loaded).
+  33/33 pass. Clang TSan allocator coverage (`VELOCITY_ENABLE_TSAN=ON`): `alloc_unit` +
+  `alloc_bench_smoke` 2/2 pass. Opt-in shim build: 37/37 (experimental, never
+  installed/auto-loaded).
 - `BENCHMARK_RESULTS.md` includes Phase 11/12 overhead, stability, real Vulkan intervals,
-  Phase 14/15 standalone Velocity Memory microbenchmarks, and Phase 16 isolated child-process
+  Phase 14/15 standalone Velocity Memory microbenchmarks, Phase 16 isolated child-process
   allocator evaluation (latency/throughput/scaling/RSS/reclamation across glibc, velocity,
-  jemalloc, tcmalloc, tcmalloc-minimal).
+  jemalloc, tcmalloc, tcmalloc-minimal), and Phase 17 before/after performance results
+  (velocity single-thread 14.57M -> 27.08M logical ops/s inv 1, 8T scaling 0.78x -> 3.02x
+  inv 1 / 2.83x inv 2, schema v4 contention + scaling efficiency, RSS/reclamation).
 - Decision: RELEASE CANDIDATE READY for validated x86_64 Linux Intel/Mesa/ANV environment.
 - Pending hardware validation (unclaimed): AMD/NVIDIA, real Proton D3D game, non-x86_64.
 
@@ -23,6 +29,10 @@
 - Release: https://github.com/sptw4488/velocity-engine/releases/tag/v0.2.0-rc2
   (pre-release with source archive, linux-x86_64 archive, SHA256SUMS).
 - CI: GitHub Actions workflow `.github/workflows/ci.yml`.
+  - Run `52542909472` on commit `e23b2ac` passed 6/6 jobs (GCC/Clang, ASan/UBSan+LSan,
+    Debian/Ubuntu/Fedora). Phase 17 adds `allocator-tsan` (Clang TSan, anchored
+    `^(alloc_unit|alloc_bench_smoke)$`)
+    and `memory-shim` (opt-in shim build + 37 tests) jobs; verify them on the pushed commit.
   - Run `52389917309` on `main` failed only in the sanitizer job's LSan step: `real_gl_preload`
     exited 5 because `tests/test_real_gl.sh` used a `VAR=... shell_function` prefix; under dash
     that exported `LD_PRELOAD` into `xvfb-run` and its cleanup tools.
@@ -63,28 +73,36 @@ ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0 ctest --test-dir build-asan
   and `--velocity-memory`/`--no-velocity-memory` CLI override: explicit child-process-only
   allocator evaluation with sanitized env, ELF library validation, timeout/group kill,
   bounded capture and reaping; parent allocator never replaced.
-- `velocity-allocator-bench` (schema v3): warm-up and repeated runs, per-call malloc/free/realloc
-  P50/P95/P99, single-timer-pair throughput, multithread `--threads LIST` scaling, `--probe`,
-  timer overhead, usable-overhead fragmentation, per-run RSS/VmHWM, velocity
-  slab-reclamation/retention metrics, optional jemalloc/tcmalloc/tcmalloc-minimal/mimalloc
-  (jemalloc validated preload in isolated child), JSON/human output.
+- `velocity-allocator-bench` (schema v4, additive over v3): warm-up and repeated runs,
+  per-call malloc/free/realloc P50/P95/P99, single-timer-pair throughput, default
+  `--threads 1,2,4,8` scaling with `scaling_efficiency`, deterministic `contention` phase
+  (`hot_small_class`, `cross_thread_free` SPSC ring handoff), `--probe`, timer overhead,
+  usable-overhead fragmentation, per-run RSS/VmHWM, velocity slab-reclamation/retention
+  metrics plus `partial_decommit_supported=false`/`partial_decommit_bytes=0`, optional
+  jemalloc/tcmalloc/tcmalloc-minimal/mimalloc (jemalloc validated preload in isolated
+  child), JSON/human output.
 - Experimental opt-in shim target `libvelocityalloc_shim.so` (`VELOCITY_BUILD_MEMORY_SHIM=ON`,
   default OFF; never installed/auto-loaded) with self-test; documented as unsuitable as a
   general malloc replacement.
 - Tests: `test_alloc.c` (unit, snapshot/verify validation, slab reclamation/active-block
   preservation, cache overflow ownership, cross-thread/TLS flush, concurrent snapshot/verify,
-  thread churn, fragmentation/alignment/realloc edges, long multithreaded stress),
+  thread churn, fragmentation/alignment/realloc edges, long multithreaded stress, plus
+  Phase 17 exhaustive size-class boundaries, cache flush races with concurrent verify, TLS
+  destructor burst churn, partial-slab live-hole reclamation safety, and 8-thread mixed long
+  stress),
   `alloc_bench_smoke`, `alloc_bench_glibc_smoke`, `real_gl_preload_env_isolation`,
   `glx_smoke`, `egl_smoke`, `vk_swapchain_smoke`, `test_proton_env.sh`,
   `test_install_lifecycle.sh`, `test_stability.sh`, CI workflow in `.github/workflows/ci.yml`.
 
 ## Next Steps (if continuing)
-- Verify remote CI on the Session 12 commit.
-- Phase 17 candidate: improve Velocity Memory multithread scaling/TLS fast path (currently
-  1.23x at 4 threads in the isolated matrix) with locked-in correctness/reclamation/verify
-  evidence; consider partial-slab `madvise` decommit only with benchmark evidence.
+- Verify remote CI (including new `allocator-tsan` and `memory-shim` jobs) on the Phase 17
+  commit/push.
+- Velocity Memory still trails jemalloc/tcmalloc-minimal in raw single-thread latency and
+  throughput and in cross-thread-free contention; Phase 17's schema v4 contention results
+  and partial-slab `madvise` safety rationale are recorded in `BENCHMARK_RESULTS.md` /
+  `KNOWN_ISSUES.md`. Any future partial-slab decommit requires a slab/metadata layout change
+  (out-of-band metadata, side free lists, and safe non-cached page sets) with new tests.
 - Investigate glibc-compatible shim edge cases only if an isolated evaluation need remains;
   keep the shim experimental, uninstalled and never auto-injected.
-- Extend CI to run the allocator TSan check and the opt-in shim build/self-test if useful.
 - Acquire AMD/NVIDIA hardware and real Proton game workload for pending validation.
 - Consider multi-hour soak test and CI packaging artifacts.

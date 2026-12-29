@@ -14,14 +14,22 @@ find_package(Threads REQUIRED)
 
 option(VELOCITY_ENABLE_WERROR "Treat warnings as errors" OFF)
 option(VELOCITY_ENABLE_SANITIZERS "Enable ASan/UBSan for development builds" OFF)
+option(VELOCITY_ENABLE_TSAN "Enable ThreadSanitizer for development builds" OFF)
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 if(VELOCITY_ENABLE_WERROR)
   add_compile_options(-Werror)
 endif()
+if(VELOCITY_ENABLE_SANITIZERS AND VELOCITY_ENABLE_TSAN)
+  message(FATAL_ERROR "VELOCITY_ENABLE_SANITIZERS and VELOCITY_ENABLE_TSAN are mutually exclusive")
+endif()
 if(VELOCITY_ENABLE_SANITIZERS)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
+endif()
+if(VELOCITY_ENABLE_TSAN)
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
 endif()
 
 set(VELOCITY_CORE_SOURCES

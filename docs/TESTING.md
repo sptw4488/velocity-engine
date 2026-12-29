@@ -8,13 +8,13 @@ never presented as validated. Run subsets with CTest label filters.
 | Unit / fixture | `unit`, `fixture` | Parser, config, statistics and synthetic fixture tests (no hardware dependency). |
 | CLI integration | `cli`, `integration` | Exercises built CLI commands and JSON output on the host. |
 | Simulated instrumentation | `mock`, `preload` | Fake GLX provider injected via `LD_PRELOAD` to verify interposition safety; mock `xvfb-run` test verifies preload env does not leak into the display wrapper. |
-| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, alignment, overflow, realloc, stats, slab reclamation/active-block preservation, cache overflow ownership, cross-thread/TLS flush, concurrent snapshot/verify, thread-churn verification, fragmentation edges and long multithreaded stress. Also isolated memory-evaluation unit tests (ELF path validation, sanitized child env, parent allocator/env preservation, child failure/timeout/output-limit recovery, probe states). |
+| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, exhaustive class-boundary mapping, alignment, overflow, realloc, stats, slab reclamation/active-block preservation, cache overflow ownership, cross-thread/TLS flush, cache-flush race workers with concurrent verify, TLS destructor burst churn, partial-slab live-hole reuse/reclamation safety, concurrent snapshot/verify, fragmentation edges and long multithreaded stress. Also isolated memory-evaluation unit tests (ELF path validation, sanitized child env, parent allocator/env preservation, child failure/timeout/output-limit recovery, probe states). |
 | Experimental shim | `unit`, `allocator`, `shim` | Opt-in shim build only (`VELOCITY_BUILD_MEMORY_SHIM=ON`): malloc/calloc/realloc/free/aligned/foreign-pointer semantics, early initialization recursion safety, threads/cross-thread frees, verification and process teardown in a dedicated `LD_PRELOAD` child. |
 | Real graphics | `real`, `graphics` | Real system GLX/EGL drivers and real Vulkan loader/Intel ANV. Skips (77) if unavailable. |
 | Vulkan layer | `real`, `graphics`, `vulkan` | Headless Vulkan device and headless swapchain frame loop under the layer. |
 | Compatibility | `real`, `compat` | Proton/Wine environment variable preservation with a real Vulkan process. |
 | Packaging | `integration`, `packaging` | User-local install, reinstall, uninstall and data preservation. |
-| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone (schema v3) allocator benchmark smoke with optional multithread scaling (warm-up/repeated runs, latency/throughput/fragmentation/RSS/reclamation; isolated children for `memory-eval`; host variance recorded). |
+| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone (schema v4) allocator benchmark smoke with multithread scaling/efficiency and contention workloads (warm-up/repeated runs, latency/throughput/fragmentation/RSS/reclamation, partial-decommit capability fields; isolated children for `memory-eval`; host variance recorded). |
 
 ## Commands
 
@@ -26,6 +26,28 @@ ctest --test-dir build -L packaging
 ctest --test-dir build -L perf
 ctest --test-dir build -L allocator
 ```
+
+## Phase 17 allocator performance/TSan validation notes
+- `test_alloc.c` additions: exhaustive 1..32768 B size-class mapping/usable/alignment/
+  round-trip accounting; `test_cache_flush_races` runs four workers doing alloc/realloc/free,
+  cross-thread handoffs and per-thread `velocity_alloc_flush_thread_cache()` while a verifier
+  thread loops snapshot/verify; `test_tls_destructor_flush_burst` churns 8-thread bursts that
+  exit with populated caches; `test_partial_slab_reclamation_safety` checks live-hole reuse
+  while co-resident blocks stay readable/verified and verifies final full-slab reclamation;
+  `test_phase17_long_stress` runs 8 mixed alloc/aligned/realloc workers for 500 rounds with
+  a concurrent verifier. Existing cache-cap-16, flush-count, cross-thread ownership and
+  reset-peak expectations are preserved.
+- `test_memory_eval.sh` asserts schema 4 and `contention` output. The helper default
+  `--threads` is `1,2,4,8`; `VELOCITY_ENABLE_TSAN=ON` enables `-fsanitize=thread` and is
+  rejected when combined with `VELOCITY_ENABLE_SANITIZERS=ON`.
+- Local verification on the Phase 17 tree: GCC 16.2.1 Release `-Werror` 36/36; GCC strict
+  `-Werror` 36/36; Clang 23.1.7 Release `-Werror` 36/36; ASan/UBSan 36/36; scoped LSan
+  33/33 (3 Vulkan/Proton tests excluded for third-party `libVkLayer_pacer.so`); Clang TSan
+  (`build-tsan`, `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`) direct `test_alloc`
+  passed and `ctest -R '^(alloc_unit|alloc_bench_smoke)$'` 2/2; opt-in shim build 37/37 with
+  `shim selftest PASS (blocks_checked=185 errors=0)` repeated 5x.
+- CI adds `allocator-tsan` (Clang TSan, anchored allocator tests) and `memory-shim` (opt-in
+  shim build + full CTest) jobs; run them on the pushed commit to verify remote execution.
 
 ## Phase 16 isolated memory evaluation validation notes
 - Config/CLI tests: `test_core.cpp` covers default-disabled, wrong-section rejection, boolean
@@ -74,7 +96,8 @@ ctest --test-dir build -L allocator
 
 ## CI
 `.github/workflows/ci.yml` builds and tests on x86_64 Linux (GCC and Clang),
-with `-Werror`, plus an ASan/UBSan job and a scoped LSan core/CLI step.
+with `-Werror`, plus an ASan/UBSan job and a scoped LSan core/CLI step, an allocator
+Clang TSan job (`alloc_unit` + `alloc_bench_smoke`), and an opt-in shim build/test job.
 Hardware-dependent tests exit with CTest skip code 77 when a device or display is unavailable.
 
 CI run `52389917309` failed in the LSan step of `real_gl_preload`: under Ubuntu's dash,

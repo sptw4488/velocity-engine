@@ -58,6 +58,47 @@ jobs:
           # third-party system implicit layer libVkLayer_pacer.so, not Velocity.
         run: ctest --test-dir build-asan --output-on-failure -E 'vulkan_layer_smoke|vulkan_swapchain_smoke|proton_env_preservation'
 
+  allocator-tsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build clang g++
+      - name: Configure with TSan (allocator coverage)
+        env:
+          CC: clang
+          CXX: clang++
+        run: cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVELOCITY_ENABLE_TSAN=ON -DVELOCITY_ENABLE_WERROR=ON -DVELOCITY_BUILD_VULKAN_LAYER=OFF
+      - name: Set TSan-compatible ASLR entropy
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Build allocator test and benchmark
+        run: cmake --build build-tsan --target test_alloc velocity-allocator-bench
+      - name: Test allocator under TSan
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --test-dir build-tsan --output-on-failure -R '^(alloc_unit|alloc_bench_smoke)$'
+
+  memory-shim:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ clang libvulkan-dev vulkan-tools \
+            libegl1-mesa-dev libgl1-mesa-dev libx11-dev libdrm-dev \
+            python3 xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0
+      - name: Configure with opt-in memory shim
+        run: cmake -S . -B build-shim -G Ninja -DCMAKE_BUILD_TYPE=Release -DVELOCITY_ENABLE_WERROR=ON -DVELOCITY_BUILD_MEMORY_SHIM=ON
+      - name: Build
+        run: cmake --build build-shim
+      - name: Test
+        run: ctest --test-dir build-shim --output-on-failure
+
   distro-build:
     runs-on: ubuntu-24.04
     strategy:

@@ -321,3 +321,140 @@ libraries; absolute RSS is not a pure heap comparison. Velocity's higher usable 
   load, and a synthetic random allocation pattern; they are not real game/engine traces.
 - Velocity Memory remains an opt-in prototype; no automatic allocator replacement occurs.
   The experimental preload shim is not used by this benchmark matrix or installed.
+
+## Phase 17 Velocity Memory performance optimization (Unreleased)
+Environment: same CachyOS x86_64 host, Intel i5-1145G7 (4C/8T), non-isolated desktop,
+GCC 16.2.1 Release build. **Before** data was captured at commit
+`e23b2acd8f30f2859f5bc28ce62822d9363c02b8` using schema v3 (`/tmp/opencode/p17_base_*.json`).
+**After** data was captured on the Phase 17 tree with schema v4, two independent benchmark
+processes per allocator, each with 3 measured runs, 300,000 latency operations, 4,096
+fragmentation blocks, and `--threads 1,2,4,8,16`. Every allocator ran in its own process;
+legacy workload fields and seeds are unchanged. The 16-thread point is included as an
+oversubscription check on this 4C/8T CPU and is not a target for ideal scaling.
+
+```sh
+./build/velocity-allocator-bench --allocator velocity --operations 300000 \
+  --frag-blocks 4096 --runs 3 --threads 1,2,4,8,16 --json
+./build/velocity-allocator-bench --allocator glibc --operations 300000 \
+  --frag-blocks 4096 --runs 3 --threads 1,2,4,8,16 --json
+LD_PRELOAD=/usr/lib/libjemalloc.so.2 VELOCITY_BENCH_PRELOAD_ALLOCATOR=jemalloc \
+  ./build/velocity-allocator-bench --allocator jemalloc --operations 300000 \
+  --frag-blocks 4096 --runs 3 --threads 1,2,4,8,16 --json
+./build/velocity-allocator-bench --allocator tcmalloc-minimal --operations 300000 \
+  --frag-blocks 4096 --runs 3 --threads 1,2,4,8,16 --json
+```
+
+Schema v4 is additive: it adds `scaling_efficiency` (scaling divided by thread count),
+a `contention` array for two deterministic workloads (`hot_small_class` and
+`cross_thread_free` using a 64-entry SPSC handoff ring between neighboring threads), and
+`partial_decommit_supported`/`partial_decommit_bytes` reclamation fields. Old schema v3
+fields remain present; the baseline did not have the contention or efficiency fields.
+
+### Root causes and implemented changes
+Controlled allocator probes and source review identified the single-thread and scaling
+costs:
+1. Every allocator call executed shared atomic read-modify-writes on global statistics
+   (`g_stats`). Removing them in a controlled probe raised single-thread alloc/free calls
+   from ~22.7M to ~58.9M calls/s. Counters/byte gauges are now per-thread and folded into
+   global totals on snapshot/stats queries and thread teardown (peaks remain per-thread
+   high-water marks plus the folded live gauge).
+2. Every cache hit/fill took a TLS spin lock; removing it in the probe raised ~67.2M
+   calls/s, but the lock is retained because snapshot/verify need to freeze each cache
+   without racing the owner. Lock-free cache redesign was not retained because it requires
+   a verification protocol change and showed no clear end-to-end win.
+3. Cache misses/overflow took padded per-class `pthread_mutex_t` locks for slab lists and
+   global free lists. Class locks are now 64-byte padded/aligned and O(1) class mapping
+   replaced the linear size-class scan. Batch refill/flush and flush-on-overflow were
+   measured and reverted because they change documented per-thread cache ownership/cap
+   semantics (cap 16/class) covered by allocator tests.
+4. Small-block free/alloc rewrote immutable header fields and used a `pthread_once` call on
+   every operation. `ensure_ready()` now has a registered fast path, immutable small-block
+   header fields are not rewritten, and only `magic`/`requested` are updated atomically
+   (`requested`/`magic` are atomic for TSan-clean concurrent snapshot/verify reads).
+5. Partial-slab page `madvise` decommit was evaluated and **not implemented**: slab metadata
+   is embedded at the mapping base, free-list links live in freed block payloads, blocks can
+   straddle pages, and TLS-cached blocks must remain readable for magic/ownership checks.
+   Decommitting any page containing live, free-list, metadata, or cached blocks would corrupt
+   allocator state or break verification; only completely idle slabs are unmapped in O(1).
+   Schema v4 reports `partial_decommit_supported=false` and `partial_decommit_bytes=0`.
+   Full-slab reclamation returns process RSS to baseline (below).
+
+### Single-thread latency and throughput (median P50 / P95 / P99 ns; throughput calls/s)
+| Allocator / tree | malloc | free | realloc | Logical ops/s | Allocator calls/s | ns/call |
+|---|---|---|---|---|---|---|
+| velocity before (schema v3, e23b2ac) | 111 / 157 / 200 | 82 / 111 / 143 | 71 / 472 / 754 | 14,569,999 | 14,594,865 | 68.52 |
+| velocity after inv 1 (schema v4) | 52 / 74 / 119 | 57 / 74 / 100 | 41 / 400 / 733 | 27,081,397 | 27,127,616 | 36.86 |
+| velocity after inv 2 (schema v4) | 52 / 78 / 120 | 57 / 77 / 105 | 41 / 396 / 700 | 25,998,985 | 26,043,357 | 38.40 |
+| glibc after inv 1 | 112 / 224 / 297 | 60 / 91 / 120 | 179 / 468 / 874 | 10,330,204 | 10,347,835 | 96.64 |
+| jemalloc after inv 1 | 32 / 42 / 107 | 39 / 49 / 113 | 72 / 309 / 636 | 34,499,905 | 34,558,785 | 28.94 |
+| tcmalloc-minimal after inv 1 | 41 / 61 / 89 | 36 / 52 / 64 | 50 / 305 / 621 | 48,377,819 | 48,460,384 | 20.64 |
+
+Velocity single-thread logical throughput improved from 14.57M to 27.08M ops/s (~1.86x,
+inv 2 26.00M / ~1.78x) and malloc/free/realloc P50 dropped from 111/82/71 ns to 52/57/41 ns.
+Jemalloc and tcmalloc-minimal remain faster on raw single-thread latency/throughput; no
+allocator-superiority claim is made.
+
+### Multithread scaling (allocator calls/s; scaling vs 1T; efficiency = scaling/threads)
+Before values are from schema v3 at commit `e23b2ac`. After values are invocation 1;
+invocation 2 runs are noted for repeatability.
+
+| Allocator / tree | 1T | 2T | 4T | 8T | 16T (oversubscribed) |
+|---|---|---|---|---|---|
+| velocity before (calls/s) | 14,906,717 | 9,006,630 | 11,131,717 | 11,581,039 | n/a |
+| velocity before scaling | 1.00 | 0.60 | 0.75 | 0.78 | n/a |
+| velocity after inv 1 (calls/s) | 23,799,257 | 37,549,760 | 64,146,084 | 71,882,839 | 66,028,195 |
+| velocity after inv 1 scaling / eff. | 1.00 / 1.00 | 1.58 / 0.79 | 2.70 / 0.67 | 3.02 / 0.38 | 2.77 / 0.17 |
+| velocity after inv 2 scaling / eff. | 1.00 / 1.00 | 1.66 / 0.83 | 2.35 / 0.59 | 2.83 / 0.35 | 2.65 / 0.17 |
+| glibc after inv 1 scaling / eff. | 1.00 / 1.00 | 1.40 / 0.70 | 2.73 / 0.68 | 3.42 / 0.43 | 0.79 / 0.05 |
+| jemalloc after inv 1 scaling / eff. | 1.00 / 1.00 | 1.62 / 0.81 | 2.38 / 0.59 | 3.73 / 0.47 | 3.26 / 0.20 |
+| tcmalloc-minimal after inv 1 scaling / eff. | 1.00 / 1.00 | 1.62 / 0.81 | 2.21 / 0.55 | 3.14 / 0.39 | 2.64 / 0.17 |
+
+Velocity multithread scaling moved from sublinear (0.60–0.78x at 2/4/8T) to 1.58–1.66x at
+2T, 2.35–2.70x at 4T and 2.83–3.02x at 8T across the two invocations, close to the
+production allocators at 4/8T on this host. 16T oversubscription is noisy (glibc inv 1
+collapsed to 0.79x, demonstrating host scheduling variance). Per-call timer overhead was
+~27–30 ns P50/P95/P99 and is included in latency numbers.
+
+### Contention workloads (schema v4, invocation 1; scaling vs 1T)
+| Allocator | hot_small_class 1T/2T/4T/8T/16T | cross_thread_free 1T/2T/4T/8T/16T |
+|---|---|---|
+| velocity | 1.00 / 0.72 / 0.91 / 1.59 / 2.97 | 1.00 / 0.26 / 0.46 / 0.79 / 0.73 |
+| glibc | 1.00 / 2.05 / 0.88 / 1.47 / 3.05 | 1.00 / 0.15 / 0.19 / 0.27 / 0.31 |
+| jemalloc | 1.00 / 0.72 / 0.96 / 1.10 / 1.98 | 1.00 / 0.16 / 0.33 / 0.51 / 0.57 |
+| tcmalloc-minimal | 1.00 / 1.72 / 0.93 / 1.23 / 2.01 | 1.00 / 0.20 / 0.30 / 0.41 / 0.59 |
+
+`hot_small_class` has all threads hammering one 64-byte size class (cache/class-lock
+contention); velocity scales to 1.59x at 8T and 2.97x at 16T (inv 2: 1.84x / 3.21x), with
+first-order contention still limiting efficiency (0.20/0.19). `cross_thread_free` hands
+blocks to the next thread through a 64-slot SPSC ring and forces cross-thread frees; every
+allocator degrades at 2T due to cross-cache ownership transfer and ring/scheduler overhead,
+and velocity remains below 1T at 8T (0.79x inv 1, 0.70x inv 2). Both contention workloads
+include ring atomics and `sched_yield` spin waits, so absolute rates are microbenchmark
+harness numbers, not application claims.
+
+### Fragmentation, RSS and slab reclamation (after inv 1; inv 2 RSS identical)
+| Allocator | Requested live bytes | Usable bytes | Usable overhead | RSS before kB | RSS at peak kB | RSS after free kB | VmHWM peak/final kB |
+|---|---|---|---|---|---|---|---|
+| glibc | 4,343,014 | 4,366,704 | 1.005455 | 10,644 | 10,680 | 10,680 | 12,524 / 14,596 |
+| velocity | 4,343,014 | 4,701,120 | 1.082456 | 2,964 | 13,384 | 2,964 | 13,644 / 13,644 |
+| jemalloc | 4,343,014 | 4,701,120 | 1.082456 | 18,656 | 18,848 | 18,848 | 18,848 / 19,212 |
+| tcmalloc-minimal | 4,343,014 | 4,648,736 | 1.070394 | 18,368 | 18,400 | 18,400 | 20,936 / 22,408 |
+
+Velocity before fragmentation RSS was 2,940 / 13,360 / 2,940 kB (before/peak/after) and
+165 slabs / 10,813,440 bytes were mapped at peak and reclaimed after free+flush (ratio 1.0,
+0 retained, 256 cached blocks -> 0 after flush, `verify_ok=true`). After Phase 17 the same
+165 slabs / 10,813,440 bytes were reclaimed in both invocations (`slab_reclamation_ratio=1.0`,
+`slab_retention_ratio=0.0`, `partial_decommit_supported=false`,
+`partial_decommit_bytes=0`); per-run RSS returned to 2,964 kB after free+flush, far below
+glibc/jemalloc/tcmalloc-minimal retention. VmHWM is process-lifetime and includes warm-up
+and all benchmark phases.
+
+### Phase 17 limitations
+- Non-isolated 4C/8T host; 16T is oversubscribed and variance is visible (glibc inv 1
+  anomaly); `hot_small_class` and `cross_thread_free` include harness ring/yield overhead.
+- Baseline schema v3 lacks contention and scaling-efficiency fields; after data is schema v4
+  and was run twice in independent processes for repeatability.
+- Velocity still trails jemalloc/tcmalloc-minimal in raw single-thread latency and
+  throughput, and cross-thread-free contention remains weak.
+- No partial-slab `madvise` decommit; full-slab reclamation only. Timer overhead is included
+  and these are synthetic microbenchmarks — no game/frame-time claim is made.

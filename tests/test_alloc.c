@@ -936,6 +936,379 @@ static void test_fragmentation_alignment_edges(void) {
     verify_ok();
 }
 
+
+/* Phase 17: exhaustive size-class boundary accounting (fast direct mapping). */
+static void test_class_mapping_boundaries(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+
+    for (size_t size = 1u; size <= 32768u; ++size) {
+        unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+        CHECK(p != NULL);
+        if (!p) continue;
+        CHECK(((uintptr_t)p % 16u) == 0u);
+        size_t usable = velocity_alloc_usable_size(p);
+        CHECK(usable >= size);
+        CHECK(usable <= 32768u);
+        p[0] = (unsigned char)(size & 0xFFu);
+        CHECK(p[0] == (unsigned char)(size & 0xFFu));
+        if (size > 1u) {
+            p[size - 1u] = (unsigned char)((size >> 8u) & 0xFFu);
+            CHECK(p[size - 1u] == (unsigned char)((size >> 8u) & 0xFFu));
+        }
+        velocity_alloc_free(p);
+    }
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
+struct flush_race_arg {
+    int id;
+    struct handoff* handoffs;
+    int handoff_count;
+    _Atomic int* handoff_index;
+    _Atomic int* stop;
+};
+
+static void* flush_race_worker(void* arg) {
+    struct flush_race_arg* a = (struct flush_race_arg*)arg;
+    uint64_t state = (uint64_t)(uintptr_t)(a->id + 1) * 0x9e3779b97f4a7c15ULL;
+    for (int round = 0; round < 160; ++round) {
+        enum { LIVE = 8 };
+        unsigned char* ptrs[LIVE];
+        size_t sizes[LIVE];
+        for (int i = 0; i < LIVE; ++i) {
+            uint64_t r = next_rand(&state);
+            sizes[i] = 17u + (size_t)(r % 1800u);
+            ptrs[i] = (unsigned char*)velocity_alloc_malloc(sizes[i]);
+            CHECK(ptrs[i] != NULL);
+            if (ptrs[i]) {
+                ptrs[i][0] = 0x31;
+                ptrs[i][sizes[i] - 1u] = 0x13;
+            }
+            if ((i % 3) == 0 && ptrs[i]) {
+                size_t grown_size = sizes[i] + 48u;
+                unsigned char* grown = (unsigned char*)velocity_alloc_realloc(
+                    ptrs[i], grown_size);
+                if (grown) {
+                    ptrs[i] = grown;
+                    sizes[i] = grown_size;
+                    grown[0] = 0x31;
+                    grown[grown_size - 1u] = 0x13;
+                }
+            }
+        }
+        for (int i = 0; i < LIVE; ++i) {
+            if (ptrs[i]) {
+                CHECK(ptrs[i][0] == 0x31);
+                CHECK(ptrs[i][sizes[i] - 1u] == 0x13);
+                velocity_alloc_free(ptrs[i]);
+            }
+        }
+        if ((round % 5) == 0) {
+            (void)velocity_alloc_flush_thread_cache();
+        }
+        for (;;) {
+            int idx = atomic_fetch_add_explicit(a->handoff_index, 1,
+                                                memory_order_relaxed);
+            if (idx >= a->handoff_count) break;
+            struct handoff* h = &a->handoffs[idx];
+            if (h->ptr) {
+                CHECK(((unsigned char*)h->ptr)[0] == 0x5D);
+                CHECK(((unsigned char*)h->ptr)[h->size - 1u] == 0xD5);
+                velocity_alloc_free(h->ptr);
+            }
+        }
+        if ((round % 9) == 0) {
+            velocity_alloc_snapshot snap;
+            snapshot_ok(&snap);
+            CHECK(snap.slabs_current <= snap.slabs_mapped_total);
+        }
+        if (atomic_load_explicit(a->stop, memory_order_relaxed)) break;
+    }
+    return NULL;
+}
+
+static void test_cache_flush_races(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+    CHECK(base.slabs_current == 0u);
+
+    enum { HANDOFFS = 160, THREADS = 4 };
+    static struct handoff handoffs[HANDOFFS];
+    for (int i = 0; i < HANDOFFS; ++i) {
+        size_t size = 128u + (size_t)(i % 5) * 128u;
+        unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+        CHECK(p != NULL);
+        if (p) {
+            p[0] = 0x5D;
+            p[size - 1u] = 0xD5;
+        }
+        handoffs[i].ptr = p;
+        handoffs[i].size = size;
+    }
+    _Atomic int handoff_index = 0;
+    atomic_store_explicit(&g_churn_stop, 0, memory_order_relaxed);
+    pthread_t verifier;
+    CHECK(pthread_create(&verifier, NULL, verify_loop_worker, NULL) == 0);
+
+    pthread_t workers[THREADS];
+    struct flush_race_arg args[THREADS];
+    for (int t = 0; t < THREADS; ++t) {
+        args[t].id = t;
+        args[t].handoffs = handoffs;
+        args[t].handoff_count = HANDOFFS;
+        args[t].handoff_index = &handoff_index;
+        args[t].stop = &g_churn_stop;
+        CHECK(pthread_create(&workers[t], NULL, flush_race_worker,
+                             &args[t]) == 0);
+    }
+    for (int t = 0; t < THREADS; ++t) pthread_join(workers[t], NULL);
+    atomic_store_explicit(&g_churn_stop, 1, memory_order_relaxed);
+    pthread_join(verifier, NULL);
+
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
+static void* tls_exit_worker(void* arg) {
+    int id = (int)(uintptr_t)arg;
+    enum { COUNT = 24 };
+    unsigned char* ptrs[COUNT];
+    for (int i = 0; i < COUNT; ++i) {
+        size_t size = 192u + (size_t)((id + i) % 4) * 64u;
+        ptrs[i] = (unsigned char*)velocity_alloc_malloc(size);
+        CHECK(ptrs[i] != NULL);
+        if (ptrs[i]) {
+            ptrs[i][0] = (unsigned char)(id + 1);
+            ptrs[i][size - 1u] = (unsigned char)(id + 2);
+        }
+    }
+    for (int i = 0; i < COUNT; ++i) {
+        if (ptrs[i]) {
+            CHECK(ptrs[i][0] == (unsigned char)(id + 1));
+            velocity_alloc_free(ptrs[i]);
+        }
+    }
+    /* Exit with populated TLS caches so the destructor must flush/reclaim. */
+    return NULL;
+}
+
+static void test_tls_destructor_flush_burst(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+
+    atomic_store_explicit(&g_churn_stop, 0, memory_order_relaxed);
+    pthread_t verifier;
+    CHECK(pthread_create(&verifier, NULL, verify_loop_worker, NULL) == 0);
+    enum { THREADS = 8 };
+    for (int round = 0; round < 6; ++round) {
+        pthread_t tids[THREADS];
+        for (int t = 0; t < THREADS; ++t) {
+            CHECK(pthread_create(&tids[t], NULL, tls_exit_worker,
+                                 (void*)(uintptr_t)(round * THREADS + t)) ==
+                  0);
+        }
+        for (int t = 0; t < THREADS; ++t) pthread_join(tids[t], NULL);
+    }
+    atomic_store_explicit(&g_churn_stop, 1, memory_order_relaxed);
+    pthread_join(verifier, NULL);
+
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
+static void test_partial_slab_reclamation_safety(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.slabs_current == 0u);
+
+    enum { COUNT = 1200 };
+    static unsigned char* blocks[COUNT];
+    for (int i = 0; i < COUNT; ++i) {
+        blocks[i] = (unsigned char*)velocity_alloc_malloc(512);
+        CHECK(blocks[i] != NULL);
+        if (blocks[i]) {
+            blocks[i][0] = (unsigned char)(i & 0xFF);
+            blocks[i][511] = (unsigned char)((i * 5) & 0xFF);
+        }
+    }
+    velocity_alloc_snapshot live;
+    snapshot_ok(&live);
+    CHECK(live.live_allocations == COUNT);
+    CHECK(live.slabs_current >= 2u);
+    CHECK(live.mapped_bytes_current >= live.slab_bytes_current);
+
+    for (int i = 0; i < COUNT; ++i) {
+        if ((i % 4) != 0 && blocks[i]) {
+            CHECK(blocks[i][0] == (unsigned char)(i & 0xFF));
+            CHECK(blocks[i][511] == (unsigned char)((i * 5) & 0xFF));
+            velocity_alloc_free(blocks[i]);
+            blocks[i] = NULL;
+        }
+    }
+    velocity_alloc_snapshot partial;
+    snapshot_ok(&partial);
+    CHECK(partial.live_allocations == (uint64_t)(COUNT / 4));
+    CHECK(partial.slabs_current >= 1u);
+    CHECK(partial.slab_bytes_current > 0u);
+    CHECK(partial.mapped_bytes_current > 0u);
+    CHECK(partial.retained_bytes_current > 0u);
+    verify_ok();
+
+    /* Reuse holes while other blocks remain live: layout/metadata must stay
+       valid, and freed blocks must never be decommitted underneath reuse. */
+    enum { REFILL = 300 };
+    static unsigned char* refill[REFILL];
+    for (int i = 0; i < REFILL; ++i) {
+        refill[i] = (unsigned char*)velocity_alloc_malloc(512);
+        CHECK(refill[i] != NULL);
+        if (refill[i]) {
+            refill[i][0] = 0xA7;
+            refill[i][511] = 0x7A;
+        }
+    }
+    for (int i = 0; i < COUNT; ++i) {
+        if (blocks[i]) {
+            CHECK(blocks[i][0] == (unsigned char)(i & 0xFF));
+            CHECK(blocks[i][511] == (unsigned char)((i * 5) & 0xFF));
+        }
+    }
+    for (int i = 0; i < REFILL; ++i) {
+        if (refill[i]) {
+            CHECK(refill[i][0] == 0xA7);
+            CHECK(refill[i][511] == 0x7A);
+            velocity_alloc_free(refill[i]);
+        }
+    }
+    verify_ok();
+
+    for (int i = 0; i < COUNT; ++i) {
+        if (blocks[i]) {
+            CHECK(blocks[i][0] == (unsigned char)(i & 0xFF));
+            CHECK(blocks[i][511] == (unsigned char)((i * 5) & 0xFF));
+            velocity_alloc_free(blocks[i]);
+            blocks[i] = NULL;
+        }
+    }
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.slab_bytes_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    CHECK(end.cached_blocks == 0u);
+    verify_ok();
+}
+
+static void* phase17_long_worker(void* arg) {
+    uint64_t state = (uint64_t)(uintptr_t)arg * 0xd6e8feb86659fd93ULL + 13u;
+    for (int round = 0; round < 500; ++round) {
+        enum { LIVE = 10 };
+        unsigned char* ptrs[LIVE];
+        size_t sizes[LIVE];
+        for (int i = 0; i < LIVE; ++i) {
+            uint64_t r = next_rand(&state);
+            if ((r & 7u) == 0u) {
+                size_t align = (size_t)1u << (4u + (r % 4u));
+                sizes[i] = 24u + (size_t)((r >> 8) % 1800u);
+                ptrs[i] = (unsigned char*)velocity_alloc_aligned_alloc(
+                    align, sizes[i]);
+                if (ptrs[i]) CHECK(((uintptr_t)ptrs[i] % align) == 0u);
+            } else {
+                sizes[i] = 8u + (size_t)((r >> 8) % 9000u);
+                ptrs[i] = (unsigned char*)velocity_alloc_malloc(sizes[i]);
+            }
+            CHECK(ptrs[i] != NULL);
+            if (ptrs[i]) {
+                ptrs[i][0] = 0x61;
+                ptrs[i][sizes[i] - 1u] = 0x16;
+            }
+            if ((i % 5) == 0 && ptrs[i]) {
+                size_t ns = sizes[i] + 96u;
+                unsigned char* grown = (unsigned char*)velocity_alloc_realloc(
+                    ptrs[i], ns);
+                if (grown) {
+                    ptrs[i] = grown;
+                    sizes[i] = ns;
+                    grown[ns - 1u] = 0x16;
+                    CHECK(grown[0] == 0x61);
+                }
+            }
+        }
+        for (int i = 0; i < LIVE; ++i) {
+            if (ptrs[i]) {
+                CHECK(ptrs[i][0] == 0x61);
+                CHECK(ptrs[i][sizes[i] - 1u] == 0x16);
+                velocity_alloc_free(ptrs[i]);
+            }
+        }
+        if ((round % 64) == 0) {
+            (void)velocity_alloc_flush_thread_cache();
+        }
+    }
+    return NULL;
+}
+
+static void test_phase17_long_stress(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+
+    enum { THREADS = 8 };
+    pthread_t tids[THREADS];
+    atomic_store_explicit(&g_churn_stop, 0, memory_order_relaxed);
+    pthread_t verifier;
+    CHECK(pthread_create(&verifier, NULL, verify_loop_worker, NULL) == 0);
+    for (int t = 0; t < THREADS; ++t) {
+        CHECK(pthread_create(&tids[t], NULL, phase17_long_worker,
+                             (void*)(uintptr_t)(t + 1)) == 0);
+    }
+    for (int t = 0; t < THREADS; ++t) pthread_join(tids[t], NULL);
+    atomic_store_explicit(&g_churn_stop, 1, memory_order_relaxed);
+    pthread_join(verifier, NULL);
+
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
 int main(void) {
     CHECK(velocity_alloc_abi_version() == VELOCITY_ALLOC_ABI_VERSION);
     test_basic_sizes();
@@ -954,6 +1327,11 @@ int main(void) {
     test_verify_during_thread_churn();
     test_fragmentation_alignment_edges();
     test_long_multithreaded_stress();
+    test_class_mapping_boundaries();
+    test_cache_flush_races();
+    test_tls_destructor_flush_burst();
+    test_partial_slab_reclamation_safety();
+    test_phase17_long_stress();
 
     velocity_alloc_stats final_stats;
     velocity_alloc_get_stats(&final_stats);

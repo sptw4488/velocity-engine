@@ -41,12 +41,22 @@ embeds its descriptor and owns a per-slab global free list, and every block has 
 header with magic/class/requested metadata for realloc, usable size and double-free detection.
 
 Freed blocks go through per-thread caches (capacity 16/class, protected by a small spin lock
-visible to snapshot/verify/flush) and overflow to per-slab global free lists under per-class
-mutexes; pthread key destructors flush caches on thread exit. Each slab tracks `outstanding`
-blocks (live + TLS-cached) under its class lock; TLS cache hits/fills do not change it. When
-`outstanding` reaches zero and the global free list contains every block, the slab is removed
-from class lists and `munmap`ed in O(1), so active allocations or TLS cache references are
-never reclaimed. Partially used slabs stay mapped (no partial-slab `madvise` decommit).
+visible to snapshot/verify/flush) and overflow to per-slab global free lists under 64-byte
+padded per-class mutexes; pthread key destructors flush caches and fold per-thread stats on
+thread exit. Each slab tracks `outstanding` blocks (live + TLS-cached) under its class lock;
+TLS cache hits/fills do not change it. When `outstanding` reaches zero and the global free
+list contains every block, the slab is removed from class lists and `munmap`ed in O(1), so
+active allocations or TLS cache references are never reclaimed. Phase 17 keeps per-thread
+operation/byte statistics in TLS and folds them into global totals on snapshot/stats/reset
+and teardown rather than doing shared atomic RMWs per call; `ensure_ready()` has a registered
+fast path; size-class lookup (`class_for_size`) is O(1); small-block headers use atomic
+`magic`/`requested` for race-free snapshot/verify reads and leave immutable fields unchanged
+on pop/push. Verification freezes caches in lock order class locks ascending -> registry ->
+cache locks. Partially used slabs stay mapped; partial-slab page `madvise` decommit is
+deliberately not implemented because embedded slab descriptors, inline free-list links in
+freed payloads, potentially page-straddling blocks, and TLS-cached headers that must remain
+readable for verification make page decommit unsafe without a layout redesign. Only fully
+idle slabs return pages via `munmap`.
 Requests above 32768 B and over-aligned requests use direct anonymous mmap raw spans
 (over-aligned allocations align a user pointer inside a raw allocation while storing the raw
 base).
@@ -85,10 +95,14 @@ Velocity Memory runs in a child linked directly against its C ABI and is include
 explicitly enabled. Any child failure, timeout or missing library is reported per allocator
 without affecting the parent or other children.
 
-Schema v3 `velocity-allocator-bench` adds `--probe`, comma-separated `--threads LIST`
-multithread scaling (worker start gate; scaling relative to 1 thread) and additive `scaling`
-JSON fields while preserving existing measured fields. `--probe` performs a tiny isolated
-load/use check for availability reporting.
+Schema v4 `velocity-allocator-bench` preserves schema v3 fields (`--probe`, comma-separated
+`--threads LIST` multithread scaling with worker start gate and scaling relative to 1 thread)
+and adds `scaling_efficiency`, a deterministic `contention` phase (`hot_small_class` and
+`cross_thread_free` SPSC ring handoff), and `partial_decommit_supported`/
+`partial_decommit_bytes` reclamation fields. Default `--threads` is `1,2,4,8`; 16+ threads
+are accepted for oversubscription checks. `--probe` performs a tiny isolated load/use check
+for availability reporting. The allocator TSan build option is `VELOCITY_ENABLE_TSAN=ON`
+(mutually exclusive with ASan/UBSan); CI runs allocator TSan and opt-in shim jobs.
 
 ## Experimental preload shim (opt-in target, never installed)
 `src/alloc/alloc_shim.c` builds only with `-DVELOCITY_BUILD_MEMORY_SHIM=ON` as

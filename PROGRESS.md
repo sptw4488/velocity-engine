@@ -300,3 +300,93 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
 - Remaining limitations: experimental shim not suitable as general malloc replacement;
   velocity multithread scaling and latency trail production allocators; benchmark is
   synthetic single-host microbenchmark with no game claim; no partial-slab decommit.
+
+## Session 13 — Phase 17: Velocity Memory Performance
+- Profiled/identified hot-path causes before optimizing: global per-op `g_stats` atomic RMWs
+  (controlled probe ~22.7M -> ~58.9M single-thread alloc/free calls/s when removed), per-cache
+  spin lock on every hit/fill (~59M -> ~67.2M in probe when removed; retained for verify
+  freeze correctness), per-class `pthread_mutex_t` on cache miss/overflow, repeated immutable
+  header writes on free, and `pthread_once` in `ensure_ready()`. No guess-driven tuning was
+  kept when tests showed semantic changes or no clear win (batch refill/flush and lock-free
+  cache experiments were reverted; cache cap 16/class and single-block pop/overflow behavior
+  preserved).
+- `src/alloc/alloc.c` changes:
+  - Per-thread statistics (`vel_thread_stats`) for counters/bytes live/peak; folded into
+    global accumulators on `velocity_alloc_snapshot_get`, `velocity_alloc_get_stats`,
+    `velocity_alloc_reset_stats` (peaks restart at current live gauge) and TLS destructor.
+    Unregistered threads/fallback use global atomics; no shared atomic RMW on registered hot
+    paths.
+  - `ensure_ready()` fast branch on registered TLS state; `pthread_once` only on slow init.
+  - Atomic `vel_hdr.magic`/`requested` (relaxed/acquire/release) for concurrent snapshot/
+    verify reads; immutable small-block fields no longer rewritten on pop/push; only one
+    global path reset on overflow.
+  - Restored per-cache spin lock with documented lock order class locks ascending ->
+    registry -> cache locks; verify freezes caches via `lock_registry_and_caches`; padded
+    cache-aligned TLS cache and 64-byte-per-class padded mutexes; O(1) `class_for_size`
+    mapping replaces linear scan.
+  - Partial-slab page `madvise` decommit explicitly evaluated and not implemented: slab
+    metadata at mapping base, inline free-list links in freed payloads, potentially
+    page-straddling blocks, and TLS-cached blocks requiring readable magic/ownership make
+    page decommit unsafe without a layout/verification redesign. Fully idle slabs remain
+    O(1) `munmap` reclaimed; snapshot/benchmark report full-slab reclamation and RSS return.
+    `allocator_bench.c` schema v4 reports `partial_decommit_supported=false`,
+    `partial_decommit_bytes=0`.
+  - Updated allocator design comments (schema v4, partial-decommit rationale, per-thread
+    stats/reset semantics).
+- `tests/test_alloc.c` Phase 17 coverage added while preserving all existing tests:
+  exhaustive 1..32768 B size-class boundary mapping/usable-size/alignment accounting;
+  concurrent flush-race workers (alloc/realloc/free, cross-thread handoffs, per-thread
+  `velocity_alloc_flush_thread_cache`, concurrent snapshot/verify loop); TLS destructor
+  burst thread churn; partial-slab live-hole reuse/reclamation safety (verifying holes reuse
+  without decommitting live metadata and final full reclamation); long 8-thread mixed
+  alloc/aligned/realloc stress with concurrent verify. CTest remains 36 normal / 37 shim.
+- `src/alloc/allocator_bench.c` schema v4 (additive over v3):
+  - default `--threads` is now `1,2,4,8` (up to 8 entries, 1..32; CLI memory-eval default
+    updated to match) and scaling rows include `scaling_efficiency`;
+  - new deterministic `contention` phase with `hot_small_class` (all threads hammering one
+    64B class) and `cross_thread_free` (64-slot SPSC handoff ring between neighboring
+    threads), JSON/human output;
+  - reclamation JSON adds `partial_decommit_supported`/`partial_decommit_bytes`;
+  - top-level schema version bumped to 4; `tests/test_memory_eval.sh` asserts schema 4 and
+    contention output.
+- Build/CI:
+  - CMake option `VELOCITY_ENABLE_TSAN=ON` adds `-fsanitize=thread -fno-omit-frame-pointer`
+    to compile/link and rejects combining it with `VELOCITY_ENABLE_SANITIZERS`.
+  - `.github/workflows/ci.yml` adds `allocator-tsan` job (Clang TSan configure/build of
+    `test_alloc` + `velocity-allocator-bench`, anchored CTest regex `^(alloc_unit|alloc_bench_smoke)$`)
+    and `memory-shim` job (opt-in `VELOCITY_BUILD_MEMORY_SHIM=ON` build + full CTest).
+- Verification on the final tree (GCC 16.2.1, Clang 23.1.7, CachyOS x86_64):
+  - GCC Release `-Werror` (`build`): 36/36 (`ctest --test-dir build --output-on-failure -j4`).
+  - GCC strict `-Werror` (`build-strict`): 36/36.
+  - Clang Release `-Werror` (`build-clang`): 36/36.
+  - ASan/UBSan (`build-asan`, `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0`,
+    `UBSAN_OPTIONS=print_stacktrace=1`): 36/36; scoped LSan (`detect_leaks=1`, excluding
+    `vulkan_layer_smoke|vulkan_swapchain_smoke|proton_env_preservation`): 33/33.
+  - Clang TSan (`build-tsan`, `-DVELOCITY_ENABLE_TSAN=ON -DVELOCITY_ENABLE_WERROR=ON
+    -DVELOCITY_BUILD_VULKAN_LAYER=OFF`, `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`):
+    direct `test_alloc` passed; `ctest -R '^(alloc_unit|alloc_bench_smoke)$'` 2/2 passed.
+  - Opt-in shim build (`build-shim`): 37/37; `tests/test_shim.sh` repeated 5x:
+    `shim selftest PASS (blocks_checked=185 errors=0)`.
+  - `git diff --check` clean.
+- Phase 17 benchmark before/after (separate processes per allocator, 2 invocations x 3 runs,
+  300k ops, 4096 frag blocks, threads 1,2,4,8 plus oversubscribed 16; before from commit
+  e23b2ac schema v3, after schema v4):
+  - Velocity single-thread logical throughput 14.57M -> 27.08M ops/s inv 1 / 26.00M inv 2
+    (~1.86x / ~1.78x); malloc/free/realloc P50 111/82/71 ns -> 52/57/41 ns;
+    jemalloc 34.50M and tcmalloc-minimal 48.38M logical ops/s after, so raw production
+    allocator lead remains.
+  - Velocity scaling 0.60/0.75/0.78x at 2/4/8T before -> 1.58/2.70/3.02x (inv 1) and
+    1.66/2.35/2.83x (inv 2); efficiency 0.79/0.67/0.38 (inv 1). Contention hot_small_class
+    1.59x at 8T (inv 2 1.84x), cross_thread_free still degrades (0.79x at 8T inv 1, 0.70x
+    inv 2). Full tables/limitations in `BENCHMARK_RESULTS.md`.
+  - Fragmentation/RSS/reclamation after: velocity RSS 2,964/13,384/2,964 kB
+    (before/peak/after), 165 slabs / 10,813,440 bytes reclaimed ratio 1.0, 0 retained,
+    256 cached -> 0 after flush, verify_ok every run; glibc after-free 10,680 kB,
+    jemalloc 18,848 kB, tcmalloc-minimal 18,400 kB.
+  - Partial-slab `madvise`: not implemented (unsafe with embedded metadata/inline free-list/
+    TLS-cached headers); schema fields false/0 and full-slab reclamation measured instead.
+- Remaining limitations: velocity still slower than jemalloc/tcmalloc-minimal single-thread
+  and in cross-thread-free contention; partial-slab decommit not implemented; TSan CI and shim
+  CI jobs must be verified on remote push; benchmark is synthetic non-isolated single-host
+  microbenchmark (16T oversubscribed, glibc inv 1 variance) with timer overhead included; no
+  game/application performance claim.

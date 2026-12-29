@@ -2,7 +2,7 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
-## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening + Phase 16 isolated evaluation
+## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation + Phase 17 performance
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
   `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), locked per-thread free
@@ -42,6 +42,27 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   assertion that shim is not installed, and isolated benchmark matrix results in
   `BENCHMARK_RESULTS.md`.
 
+- Phase 17 Velocity Memory performance: per-thread counters/byte gauges folded on
+  snapshot/stats/reset/thread exit (removes shared per-op `g_stats` atomics); fast
+  registered `ensure_ready()` path; atomic `magic`/`requested` block headers with immutable
+  small-block fields; 64-byte-padded per-class mutexes and cache-aligned TLS state; O(1)
+  `class_for_size` mapping. Cache spin lock retained for verify freeze correctness; batch
+  refill/flush and lock-free cache experiments reverted when tests encoded original cache
+  semantics or showed no clear win.
+- `velocity-allocator-bench` schema v4 (additive over v3): default `--threads 1,2,4,8`
+  (including CLI `memory-eval` default), `scaling_efficiency` field, new deterministic
+  `contention` phase (`hot_small_class`, `cross_thread_free` SPSC ring), and reclamation
+  `partial_decommit_supported=false` / `partial_decommit_bytes=0` fields documenting that
+  safe partial-slab page `madvise` decommit is not implemented (embedded slab metadata,
+  inline free-list links and TLS-cached headers make page decommit unsafe; idle slabs stay
+  O(1) `munmap` reclaimed).
+- Extended `tests/test_alloc.c` with exhaustive size-class boundary mapping, cache-flush
+  race workers with concurrent snapshot/verify, TLS-destructor churn burst, partial-slab
+  live-hole reuse/reclamation safety, and 8-thread mixed long stress.
+- CMake `VELOCITY_ENABLE_TSAN=ON` option (mutually exclusive with sanitizers) and CI jobs:
+  `allocator-tsan` (Clang TSan `alloc_unit` + `alloc_bench_smoke`) and `memory-shim`
+  (opt-in shim build + 37 tests).
+
 ### Changed
 - Velocity Memory freed small blocks are cached per thread (cap 16/class) with a spin lock
   visible to snapshot/verify/flush, then move to per-slab global lists under per-class locks;
@@ -61,6 +82,13 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   exist, and historical rc1 checklist status is marked as historical.
 
 ### Verification
+- Phase 17 final tree: GCC Release `-Werror` 36/36, GCC strict 36/36, Clang 36/36,
+  ASan/UBSan 36/36, scoped LSan 33/33 (3 Vulkan/Proton tests excluded due to third-party
+  `libVkLayer_pacer.so`), Clang TSan `alloc_unit` + `alloc_bench_smoke` 2/2 (direct
+  `test_alloc` passed), opt-in shim build 37/37 with `shim selftest PASS
+  (blocks_checked=185 errors=0)` repeated 5x. Benchmark before/after (schema v3 -> v4):
+  velocity single-thread 14.57M -> 27.08M logical ops/s inv 1 (26.00M inv 2), 8T scaling
+  0.78x -> 3.02x inv 1 (2.83x inv 2), reclamation ratio 1.0 and RSS after free 2,964 kB.
 - Phase 16 final tree: Release, strict `-Werror`, GCC, Clang, ASan/UBSan 36/36; scoped LSan
   33/33 (3 Vulkan/Proton tests excluded due to third-party `libVkLayer_pacer.so`); opt-in
   shim build 37/37 with repeated `shim selftest PASS (blocks_checked=185 errors=0)`.
