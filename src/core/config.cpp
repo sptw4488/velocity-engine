@@ -85,6 +85,7 @@ Config default_config() {
     cfg.optimization_enabled = false;
     cfg.opt_low_overhead_collector = false;
     cfg.opt_cache_static_queries = false;
+    cfg.velocity_memory_evaluation = false;
     return cfg;
 }
 
@@ -152,7 +153,8 @@ Status parse_config_text(std::string_view text, Config& cfg) {
             }
             section = trim(std::string_view(line).substr(1, line.size() - 2));
             if (section != "general" && section != "instrumentation" &&
-                section != "diagnostics" && section != "optimization") {
+                section != "diagnostics" && section != "optimization" &&
+                section != "memory_evaluation") {
                 return Status::error("line " + std::to_string(line_no) +
                                      ": unknown section [" + section + "]");
             }
@@ -194,13 +196,14 @@ Status parse_config_text(std::string_view text, Config& cfg) {
                    key == "cpu" || key == "memory" || key == "gpu" ||
                    key == "pressure" || key == "perf_counters" ||
                    key == "enabled" || key == "low_overhead_collector" ||
-                   key == "cache_static_queries") {
+                   key == "cache_static_queries" || key == "velocity_memory") {
             const char* expected = "diagnostics";
             if (key == "telemetry_enabled") expected = "general";
             else if (key == "vulkan_layer" || key == "opengl_preload" ||
                      key == "capture_frametimes") expected = "instrumentation";
             else if (key == "enabled" || key == "low_overhead_collector" ||
                      key == "cache_static_queries") expected = "optimization";
+            else if (key == "velocity_memory") expected = "memory_evaluation";
             if (auto s = require_section(expected); !s) return s;
             bool b = false;
             if (!parse_bool(value, b)) {
@@ -219,6 +222,7 @@ Status parse_config_text(std::string_view text, Config& cfg) {
             else if (key == "enabled") cfg.optimization_enabled = b;
             else if (key == "low_overhead_collector") cfg.opt_low_overhead_collector = b;
             else if (key == "cache_static_queries") cfg.opt_cache_static_queries = b;
+            else if (key == "velocity_memory") cfg.velocity_memory_evaluation = b;
         } else if (key == "telemetry_interval_ms" || key == "telemetry_buffer_frames") {
             if (auto s = require_section("general"); !s) return s;
             int v = 0;
@@ -281,7 +285,9 @@ std::string config_to_text(const Config& cfg) {
         << "\n[optimization]\n"
         << "enabled = " << (cfg.optimization_enabled ? "true" : "false") << "\n"
         << "low_overhead_collector = " << (cfg.opt_low_overhead_collector ? "true" : "false") << "\n"
-        << "cache_static_queries = " << (cfg.opt_cache_static_queries ? "true" : "false") << "\n";
+        << "cache_static_queries = " << (cfg.opt_cache_static_queries ? "true" : "false") << "\n"
+        << "\n[memory_evaluation]\n"
+        << "velocity_memory = " << (cfg.velocity_memory_evaluation ? "true" : "false") << "\n";
     return out.str();
 }
 

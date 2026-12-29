@@ -8,7 +8,8 @@ src/runtime/            libvelocity.so: C ABI runtime + opt-in GLX/EGL preload h
 src/layer/              libVkLayer_velocity.so: Vulkan observational layer
 src/cli/                velocity CLI
 src/monitor/            velocity-monitor
-src/alloc/              libvelocityalloc.so: standalone Velocity Memory allocator prototype
+src/alloc/              libvelocityalloc.so: standalone Velocity Memory allocator prototype,
+                        velocity-allocator-bench, experimental opt-in alloc_shim.c
 src/bench/              velocity-alloc-bench helper
 tests/                  Unit, CLI, preload, Vulkan layer, launch, install/uninstall tests
 scripts/                install/uninstall, velocity-launch, benchmark.py
@@ -60,6 +61,47 @@ does not claim arbitrary/unmapped pointers are safe to pass. This module is not 
 `velocity-allocator-bench` measures it directly (latency, throughput, usable-overhead
 fragmentation, RSS and slab reclamation) against glibc and optional installed allocators in
 separate benchmark processes.
+
+## Isolated memory evaluation (explicit opt-in)
+`velocity memory-eval status|run` (core: `src/core/memory_eval.cpp`,
+`include/velocity/memory_eval.h`) never changes the calling process's allocator or
+environment. Configuration key `[memory_evaluation] velocity_memory` defaults to false;
+`--velocity-memory` / `--no-velocity-memory` override it for one invocation only. `status`
+probes each candidate (`glibc`, `velocity`, `jemalloc`, `tcmalloc`, `tcmalloc-minimal`,
+`mimalloc`) in a small isolated child and reports availability, mode, enable state and
+reason. `run` executes the full `velocity-allocator-bench` workload in one child per selected
+allocator.
+
+Isolation details: the helper is located next to `/proc/self/exe`; each child uses
+`fork`/`execve` without a shell, a sanitized environment allowlist (`PATH`, `LC_ALL`, `LANG`
+and sanitizer options only — inherited `LD_PRELOAD`, `LD_LIBRARY_PATH` and `VELOCITY_BENCH_*`
+are never forwarded), a new process group, bounded stdout/stderr capture (4 MiB), a
+per-child timeout with `SIGKILL` to the process group, and mandatory `waitpid` reaping.
+Optional production libraries are discovered in standard system library directories and
+validated as absolute, canonical, regular 64-bit ELF `ET_DYN` matching the host machine
+before use. jemalloc is loaded only in its isolated child via validated `LD_PRELOAD`
+(initial-exec TLS blocks dlopen); tcmalloc/mimalloc are dlopened by the helper child.
+Velocity Memory runs in a child linked directly against its C ABI and is included only when
+explicitly enabled. Any child failure, timeout or missing library is reported per allocator
+without affecting the parent or other children.
+
+Schema v3 `velocity-allocator-bench` adds `--probe`, comma-separated `--threads LIST`
+multithread scaling (worker start gate; scaling relative to 1 thread) and additive `scaling`
+JSON fields while preserving existing measured fields. `--probe` performs a tiny isolated
+load/use check for availability reporting.
+
+## Experimental preload shim (opt-in target, never installed)
+`src/alloc/alloc_shim.c` builds only with `-DVELOCITY_BUILD_MEMORY_SHIM=ON` as
+`libvelocityalloc_shim.so`, is excluded from install rules, and is never loaded by the CLI,
+runtime, launcher or normal tests. It interposes malloc/calloc/realloc/free, aligned and
+memalign APIs and usable-size queries, forwarding allocations to Velocity Memory and
+tracking shim-owned pointers in a hash table allocated via `__libc_malloc`; foreign pointers
+are delegated to glibc `__libc_*`. A thread-local recursion guard protects initialization,
+TLS-backed state serves concurrent threads, cross-thread frees consult the table, and the
+self-test checks aligned semantics, foreign page-boundary pointers, threads, verification
+and deliberate teardown allocation. It is a correctness experiment for isolated evaluation,
+not a general-purpose allocator replacement; mixed hidden/interposed glibc allocation paths
+remain unsupported, so it stays disabled by default and is not used for game processes.
 
 ## Optimization model
 All switches are user-space config booleans, off by default in diagnostics, individually

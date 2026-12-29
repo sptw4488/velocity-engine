@@ -2,7 +2,7 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
-## [Unreleased] - CI reliability and Velocity Memory prototype + Phase 15 hardening
+## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening + Phase 16 isolated evaluation
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
   `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), locked per-thread free
@@ -28,6 +28,19 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   CMake shared target/install rules for `velocity_alloc`, benchmark target, and four new
   CTest entries (`alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
   `real_gl_preload_env_isolation`).
+- Phase 16 isolated memory evaluation: `[memory_evaluation] velocity_memory` config opt-in
+  (default false) and CLI `--velocity-memory`/`--no-velocity-memory` override;
+  `velocity memory-eval status|run` with sanitized child environment, validated ELF
+  preload paths, no-shell fork/exec children, process-group timeout kill, bounded capture,
+  reaping and per-allocator failure reporting; parent process allocator/env unchanged.
+- `velocity-allocator-bench` schema v3 with `--probe`, comma-separated `--threads LIST`
+  multithread scaling and additive `scaling` output fields, preserving schema v2 fields.
+- Experiments: separate opt-in `VELOCITY_BUILD_MEMORY_SHIM=ON` target
+  `libvelocityalloc_shim.so` (default OFF, never installed/auto-loaded) with ownership-table
+  shim and `shim_semantics` self-test; aligned `usable_size_of_header` fix for actual aligned
+  capacity. Tests: `test_memory_eval.cpp`, `test_memory_eval.sh`, config tests, install
+  assertion that shim is not installed, and isolated benchmark matrix results in
+  `BENCHMARK_RESULTS.md`.
 
 ### Changed
 - Velocity Memory freed small blocks are cached per thread (cap 16/class) with a spin lock
@@ -48,11 +61,13 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   exist, and historical rc1 checklist status is marked as historical.
 
 ### Verification
-- Release, strict `-Werror`, GCC, Clang, ASan/UBSan: 32/32 tests pass; scoped LSan 29/29.
-  3 Vulkan/Proton tests remain excluded from LSan due to third-party `libVkLayer_pacer.so`.
-- Clang TSan on allocator sources/tests passed; Phase 15 benchmark matrix validated all
-  JSON runs (`schema_version=2`, velocity `verify_ok=true`) and recorded in
-  `BENCHMARK_RESULTS.md`.
+- Phase 16 final tree: Release, strict `-Werror`, GCC, Clang, ASan/UBSan 36/36; scoped LSan
+  33/33 (3 Vulkan/Proton tests excluded due to third-party `libVkLayer_pacer.so`); opt-in
+  shim build 37/37 with repeated `shim selftest PASS (blocks_checked=185 errors=0)`.
+- Phase 15 verification was 32/32 (scoped LSan 29/29) and Clang TSan on allocator
+  sources/tests passed. Phase 16 isolated matrix (schema v3, 2 invocations x 3 runs)
+  validated glibc/velocity/jemalloc/tcmalloc/tcmalloc-minimal with `verify_ok=true`;
+  recorded in `BENCHMARK_RESULTS.md`.
 
 ## [0.2.0-rc2] - CI portability fixes
 ### Fixed

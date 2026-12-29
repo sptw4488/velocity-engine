@@ -35,7 +35,33 @@ void test_config_defaults() {
     CHECK(cfg.profile == velocity::ProfileId::Diagnostics);
     CHECK(cfg.telemetry_enabled == false);
     CHECK(cfg.optimization_enabled == false);
+    CHECK(cfg.velocity_memory_evaluation == false);
     CHECK(velocity::validate_config(cfg).ok);
+    CHECK(velocity::config_to_text(cfg).find("[memory_evaluation]") !=
+          std::string::npos);
+}
+
+void test_config_memory_evaluation() {
+    velocity::Config cfg;
+    auto st = velocity::parse_config_text(
+        "[general]\nprofile = diagnostics\n"
+        "[memory_evaluation]\nvelocity_memory = true\n", cfg);
+    CHECK(st.ok);
+    CHECK(cfg.velocity_memory_evaluation == true);
+    CHECK(velocity::config_to_text(cfg).find("velocity_memory = true") !=
+          std::string::npos);
+
+    velocity::Config wrong;
+    auto bad = velocity::parse_config_text(
+        "[diagnostics]\nvelocity_memory = true\n", wrong);
+    CHECK(!bad.ok);
+    CHECK(bad.message.find("must be in [memory_evaluation]") !=
+          std::string::npos);
+
+    velocity::Config bad_bool;
+    auto bad2 = velocity::parse_config_text(
+        "[memory_evaluation]\nvelocity_memory = perhaps\n", bad_bool);
+    CHECK(!bad2.ok);
 }
 
 void test_config_parse_valid() {
@@ -416,6 +442,7 @@ void test_cpu_and_memory_available() {
 
 int main() {
     test_config_defaults();
+    test_config_memory_evaluation();
     test_config_parse_valid();
     test_config_rejects_unknown_key();
     test_config_rejects_bad_bool();

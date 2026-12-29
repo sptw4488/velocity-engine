@@ -43,6 +43,9 @@ struct Config {
     bool opt_low_overhead_collector = false;
     bool opt_cache_static_queries = false;
 
+    // memory evaluation (explicit opt-in; never replaces the process allocator)
+    bool velocity_memory_evaluation = false;
+
     std::vector<std::string> validation_errors;
 
     bool valid() const { return validation_errors.empty(); }

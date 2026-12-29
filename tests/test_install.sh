@@ -36,6 +36,13 @@ for f in \
   fi
 done
 
+if [ -e "$LIBDIR/libvelocityalloc_shim.so" ] || \
+   [ -e "$PREFIX/bin/velocityalloc_shim" ]; then
+  echo "experimental preload shim must never be installed" >&2
+  exit 1
+fi
+"$PREFIX/bin/velocity" --json memory-eval status >/dev/null
+
 # Create an unrelated user file in the prefix and ensure uninstall leaves it.
 UNRELATED="$PREFIX/share/velocity-engine/user-note.txt"
 echo "keep me" > "$UNRELATED"

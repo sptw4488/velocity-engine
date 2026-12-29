@@ -679,7 +679,17 @@ static void* aligned_alloc_internal(size_t alignment, size_t size,
 
 static size_t usable_size_of_header(const vel_hdr* hdr) {
     if (!hdr || hdr->magic != VEL_MAGIC_ACTIVE) return 0;
-    if (hdr->flags & VEL_FLAG_ALIGNED) return (size_t)hdr->requested;
+    if (hdr->flags & VEL_FLAG_ALIGNED) {
+        if (!hdr->raw) return 0;
+        const vel_hdr* raw_hdr =
+            (const vel_hdr*)((const char*)hdr->raw - VEL_HDR_SIZE);
+        size_t raw_usable = usable_size_of_header(raw_hdr);
+        uintptr_t raw_user = (uintptr_t)hdr->raw;
+        uintptr_t aligned_user = (uintptr_t)((const char*)hdr + VEL_HDR_SIZE);
+        if (aligned_user <= raw_user) return 0;
+        size_t consumed = (size_t)(aligned_user - raw_user);
+        return raw_usable > consumed ? raw_usable - consumed : 0;
+    }
     if (hdr->class_idx == VEL_CLASS_LARGE) {
         size_t span = (size_t)hdr->span_or_align;
         return span > VEL_HDR_SIZE ? span - VEL_HDR_SIZE : 0;

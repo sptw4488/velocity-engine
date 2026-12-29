@@ -31,6 +31,7 @@ set(VELOCITY_CORE_SOURCES
   src/core/cpu.cpp
   src/core/cpu_process.cpp
   src/core/memory.cpp
+  src/core/memory_eval.cpp
   src/core/gpu.cpp
   src/core/frame_stats.cpp
   src/core/frame_trace.cpp
@@ -111,8 +112,29 @@ set_target_properties(velocity_alloc PROPERTIES
   OUTPUT_NAME velocityalloc
 )
 
+option(VELOCITY_BUILD_MEMORY_SHIM
+  "Build experimental isolated LD_PRELOAD malloc shim target (never installed or auto-loaded)" OFF)
+if(VELOCITY_BUILD_MEMORY_SHIM)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "VELOCITY_BUILD_MEMORY_SHIM is only supported on Linux/glibc")
+  endif()
+  # Experimental opt-in target: separate from all normal libraries/binaries,
+  # never installed, never loaded unless a test explicitly sets LD_PRELOAD.
+  add_library(velocity_alloc_shim SHARED src/alloc/alloc_shim.c)
+  target_link_libraries(velocity_alloc_shim PRIVATE velocity_alloc)
+  target_compile_definitions(velocity_alloc_shim PRIVATE _GNU_SOURCE)
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(velocity_alloc_shim PRIVATE -ftls-model=initial-exec)
+  endif()
+  set_target_properties(velocity_alloc_shim PROPERTIES
+    OUTPUT_NAME velocityalloc_shim
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 0
+  )
+endif()
+
 add_executable(velocity-allocator-bench src/alloc/allocator_bench.c)
-target_link_libraries(velocity-allocator-bench PRIVATE velocity_alloc ${CMAKE_DL_LIBS})
+target_link_libraries(velocity-allocator-bench PRIVATE velocity_alloc Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_definitions(velocity-allocator-bench PRIVATE _GNU_SOURCE)
 
 install(TARGETS velocity velocity-monitor velocity-alloc-bench

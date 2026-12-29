@@ -12,7 +12,12 @@
  *   --warmup N                  untimed warm-up operations (default max(1000,
  *                               operations/10); 0 disables)
  *   --runs N                    repeated measured runs (default 3, 1..20)
- *   --json                      machine-readable (schema_version 2) output
+ *   --threads LIST              comma-separated thread counts for the
+ *                               multithread scaling phase (default 1,2,4;
+ *                               each 1..32, max 8 entries)
+ *   --probe                     tiny load/use probe used by isolated parent
+ *                               orchestration; prints JSON when --json
+ *   --json                      machine-readable (schema_version 3) output
  *
  * Workloads are deterministic (fixed seeds and schedule) so runs and
  * allocators see the same sizes/sequence. Latency samples include the
@@ -39,6 +44,7 @@
 #include "velocity/alloc.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stddef.h>
@@ -55,7 +61,7 @@
 #define BENCH_MAX_RUNS 20
 #define BENCH_MAX_ALLOCATORS 8
 #define BENCH_WORKLOAD_VERSION 1u
-#define BENCH_SCHEMA_VERSION 2u
+#define BENCH_SCHEMA_VERSION 3u
 #define BENCH_MAX_LIVE 512
 #define BENCH_SIZE_MIN 16u
 #define BENCH_SIZE_SPAN 4081u /* sizes 16..4096 inclusive */
@@ -63,6 +69,8 @@
 #define BENCH_WARMUP_SEED 0x243f6a8885a308d3ULL
 #define BENCH_FRAG_SEED 0x0123456789abcdefULL
 #define BENCH_TIMER_SAMPLES 1000
+#define BENCH_MAX_THREAD_MODES 8
+#define BENCH_MAX_THREADS 32
 
 typedef struct alloc_ops {
     const char* name;
@@ -185,6 +193,7 @@ static int load_dynamic_allocator(const char* name, loaded_alloc* out) {
     }
     a.ops.name = a.name;
     *out = a;
+    out->ops.name = out->name;
     return 1;
 }
 
@@ -602,6 +611,16 @@ typedef struct throughput_summary {
     double ns_per_allocator_call;
 } throughput_summary;
 
+typedef struct scaling_summary {
+    int threads;
+    long operations_per_thread;
+    uint64_t total_allocator_calls;
+    uint64_t elapsed_ns;
+    double logical_ops_per_sec;
+    double allocator_calls_per_sec;
+    double scaling_vs_1_thread;
+} scaling_summary;
+
 typedef struct run_result {
     latency_summary timer_l;
     latency_summary malloc_l;
@@ -624,6 +643,9 @@ typedef struct result_set {
     run_result run_results[BENCH_MAX_RUNS];
     run_result summary;
     int has_velocity;
+    int thread_counts[BENCH_MAX_THREAD_MODES];
+    int thread_count;
+    scaling_summary scaling[BENCH_MAX_THREAD_MODES];
 } result_set;
 
 static latency_summary median_latency_summary(const run_result* runs, int n,
@@ -793,10 +815,19 @@ static void summarize_run(const result_set* rs, run_result* out) {
     }
 }
 
+static int execute_scaling(const loaded_alloc* alloc, long operations,
+                           const int* thread_counts, int thread_count,
+                           result_set* rs);
+
 static int execute_runs(const loaded_alloc* alloc, long operations,
                         long frag_blocks, long warmup_operations, int runs,
+                        const int* thread_counts, int thread_count,
                         result_set* rs) {
     memset(rs, 0, sizeof(*rs));
+    rs->thread_count = thread_count;
+    for (int i = 0; i < thread_count; ++i) {
+        rs->thread_counts[i] = thread_counts[i];
+    }
     rs->alloc = *alloc;
     rs->operations = operations;
     rs->frag_blocks = frag_blocks;
@@ -898,6 +929,155 @@ static int execute_runs(const loaded_alloc* alloc, long operations,
         latency_free(&realloc_l);
     }
     summarize_run(rs, &rs->summary);
+    if (!execute_scaling(alloc, operations, rs->thread_counts,
+                         rs->thread_count, rs)) {
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct scaling_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int start;
+} scaling_gate;
+
+typedef struct thread_worker_arg {
+    const alloc_ops* ops;
+    long operations;
+    uint64_t seed;
+    uint64_t calls;
+    int ok;
+    scaling_gate* gate;
+} thread_worker_arg;
+
+static void* scaling_worker(void* arg) {
+    thread_worker_arg* w = (thread_worker_arg*)arg;
+    w->calls = 0u;
+    if (w->gate) {
+        pthread_mutex_lock(&w->gate->mu);
+        while (!w->gate->start) {
+            pthread_cond_wait(&w->gate->cv, &w->gate->mu);
+        }
+        pthread_mutex_unlock(&w->gate->mu);
+    }
+    w->ok = run_workload(w->ops, w->operations, w->seed, 0, NULL, NULL,
+                         NULL, &w->calls);
+    return NULL;
+}
+
+static int execute_scaling(const loaded_alloc* alloc, long operations,
+                           const int* thread_counts, int thread_count,
+                           result_set* rs) {
+    rs->thread_count = thread_count;
+    for (int i = 0; i < thread_count; ++i) {
+        rs->thread_counts[i] = thread_counts[i];
+    }
+    for (int m = 0; m < thread_count; ++m) {
+        int nt = thread_counts[m];
+        if (nt < 1) nt = 1;
+        if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+        pthread_t* tids =
+            (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+        thread_worker_arg* args =
+            (thread_worker_arg*)calloc((size_t)nt,
+                                       sizeof(thread_worker_arg));
+        if (!tids || !args) {
+            free(tids);
+            free(args);
+            fprintf(stderr, "out of memory for scaling phase\n");
+            return 0;
+        }
+        scaling_gate gate;
+        int gate_ok = pthread_mutex_init(&gate.mu, NULL) == 0;
+        if (gate_ok) {
+            gate_ok = pthread_cond_init(&gate.cv, NULL) == 0;
+            if (!gate_ok) pthread_mutex_destroy(&gate.mu);
+        }
+        gate.start = 0;
+        if (!gate_ok) {
+            free(tids);
+            free(args);
+            fprintf(stderr, "scaling phase synchronization init failed\n");
+            return 0;
+        }
+        for (int t = 0; t < nt; ++t) {
+            args[t].ops = &alloc->ops;
+            args[t].operations = operations;
+            uint64_t seed = BENCH_WORKLOAD_SEED ^
+                            (0x9e3779b97f4a7c15ULL *
+                             (uint64_t)(t + 1));
+            if (seed == 0u) seed = 1u; /* xorshift would stay zero forever */
+            args[t].seed = seed;
+            args[t].gate = &gate;
+        }
+        int created = 0;
+        int create_failed = 0;
+        for (int t = 0; t < nt; ++t) {
+            if (pthread_create(&tids[t], NULL, scaling_worker, &args[t]) !=
+                0) {
+                create_failed = 1;
+                break;
+            }
+            ++created;
+        }
+        uint64_t t0 = now_ns();
+        pthread_mutex_lock(&gate.mu);
+        gate.start = 1;
+        pthread_cond_broadcast(&gate.cv);
+        pthread_mutex_unlock(&gate.mu);
+        for (int t = 0; t < created; ++t) {
+            (void)pthread_join(tids[t], NULL);
+        }
+        uint64_t t1 = now_ns();
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+        if (create_failed) {
+            free(tids);
+            free(args);
+            fprintf(stderr, "scaling phase thread creation failed\n");
+            return 0;
+        }
+        uint64_t calls = 0u;
+        int all_ok = 1;
+        for (int t = 0; t < nt; ++t) {
+            calls += args[t].calls;
+            if (!args[t].ok) all_ok = 0;
+        }
+        free(tids);
+        free(args);
+        if (!all_ok) {
+            fprintf(stderr, "scaling phase workload failed\n");
+            return 0;
+        }
+        scaling_summary* s = &rs->scaling[m];
+        memset(s, 0, sizeof(*s));
+        s->threads = nt;
+        s->operations_per_thread = operations;
+        s->total_allocator_calls = calls;
+        s->elapsed_ns = t1 - t0;
+        double elapsed_s = (double)(t1 - t0) / 1000000000.0;
+        double logical_ops = (double)operations * (double)nt;
+        s->logical_ops_per_sec =
+            elapsed_s > 0.0 ? logical_ops / elapsed_s : 0.0;
+        s->allocator_calls_per_sec =
+            elapsed_s > 0.0 ? (double)calls / elapsed_s : 0.0;
+    }
+    double baseline = 0.0;
+    for (int m = 0; m < thread_count; ++m) {
+        if (rs->scaling[m].threads == 1) {
+            baseline = rs->scaling[m].allocator_calls_per_sec;
+            break;
+        }
+    }
+    for (int m = 0; m < thread_count; ++m) {
+        if (baseline > 0.0) {
+            rs->scaling[m].scaling_vs_1_thread =
+                rs->scaling[m].allocator_calls_per_sec / baseline;
+        } else {
+            rs->scaling[m].scaling_vs_1_thread = 0.0;
+        }
+    }
     return 1;
 }
 
@@ -1128,6 +1308,22 @@ static void print_result_json(const result_set* rs) {
     print_reclamation_json(&rs->summary.frag);
     printf(",\n    \"verify_ok\": %s\n  },\n",
            rs->summary.verify_ok ? "true" : "false");
+    printf("  \"scaling\": [\n");
+    for (int i = 0; i < rs->thread_count; ++i) {
+        const scaling_summary* sc = &rs->scaling[i];
+        printf("    {\"threads\": %d, \"operations_per_thread\": %ld"
+               ", \"total_allocator_calls\": %" PRIu64
+               ", \"elapsed_ns\": %" PRIu64
+               ", \"logical_ops_per_sec\": %.3f"
+               ", \"allocator_calls_per_sec\": %.3f"
+               ", \"scaling_vs_1_thread\": %.6f}%s\n",
+               sc->threads, sc->operations_per_thread,
+               sc->total_allocator_calls, sc->elapsed_ns,
+               sc->logical_ops_per_sec, sc->allocator_calls_per_sec,
+               sc->scaling_vs_1_thread,
+               i + 1 < rs->thread_count ? "," : "");
+    }
+    printf("  ],\n");
     printf("  \"runs\": [\n");
     for (int i = 0; i < rs->runs; ++i) {
         print_run_json(rs, &rs->run_results[i], i + 1);
@@ -1247,6 +1443,15 @@ static void print_result_human(const result_set* rs) {
                rs->summary.frag.slab_reclamation_ratio,
                rs->summary.frag.slab_retention_ratio);
     }
+    printf("  scaling:");
+    for (int i = 0; i < rs->thread_count; ++i) {
+        const scaling_summary* sc = &rs->scaling[i];
+        printf(" [threads=%d allocator_calls_per_sec=%.2f "
+               "logical_ops_per_sec=%.2f scaling_vs_1=%.4f]",
+               sc->threads, sc->allocator_calls_per_sec,
+               sc->logical_ops_per_sec, sc->scaling_vs_1_thread);
+    }
+    printf("\n");
 }
 
 static int prepare_allocator(const char* name, loaded_alloc* out) {
@@ -1316,7 +1521,8 @@ static void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [--allocator velocity|glibc|jemalloc|tcmalloc|"
             "tcmalloc-minimal|mimalloc[,NAME...]] [--operations N] "
-            "[--frag-blocks N] [--warmup N] [--runs N] [--json]\n",
+            "[--frag-blocks N] [--warmup N] [--runs N] [--threads LIST] "
+            "[--probe] [--json]\n",
             argv0);
 }
 
@@ -1327,6 +1533,8 @@ int main(int argc, char** argv) {
     long warmup = -1;
     int runs = 3;
     int json = 0;
+    int probe = 0;
+    const char* threads_arg = "1,2,4";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--allocator") == 0 && i + 1 < argc) {
             allocator_arg = argv[++i];
@@ -1338,12 +1546,87 @@ int main(int argc, char** argv) {
             warmup = strtol(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) {
             runs = (int)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            threads_arg = argv[++i];
+        } else if (strcmp(argv[i], "--probe") == 0) {
+            probe = 1;
         } else if (strcmp(argv[i], "--json") == 0) {
             json = 1;
         } else {
             usage(argv[0]);
             return 2;
         }
+    }
+    int thread_counts[BENCH_MAX_THREAD_MODES];
+    int thread_count = 0;
+    {
+        char threads_copy[256];
+        (void)snprintf(threads_copy, sizeof(threads_copy), "%s",
+                       threads_arg);
+        char* save_t = NULL;
+        for (char* tok = strtok_r(threads_copy, ",", &save_t); tok;
+             tok = strtok_r(NULL, ",", &save_t)) {
+            while (*tok == ' ') ++tok;
+            char* end = tok + strlen(tok);
+            while (end > tok && end[-1] == ' ') *--end = '\0';
+            if (*tok == '\0') continue;
+            char* num_end = NULL;
+            long value = strtol(tok, &num_end, 10);
+            if (!num_end || *num_end != '\0' || value < 1 ||
+                value > BENCH_MAX_THREADS) {
+                fprintf(stderr,
+                        "invalid --threads entry '%s' (expected 1..%d)\n",
+                        tok, BENCH_MAX_THREADS);
+                return 2;
+            }
+            if (thread_count >= BENCH_MAX_THREAD_MODES) {
+                fprintf(stderr, "too many --threads entries (max %d)\n",
+                        BENCH_MAX_THREAD_MODES);
+                return 2;
+            }
+            int duplicate = 0;
+            for (int t = 0; t < thread_count; ++t) {
+                if (thread_counts[t] == (int)value) duplicate = 1;
+            }
+            if (!duplicate) thread_counts[thread_count++] = (int)value;
+        }
+        if (thread_count == 0) {
+            fprintf(stderr, "--threads requires at least one value\n");
+            return 2;
+        }
+    }
+    if (probe) {
+        loaded_alloc a;
+        if (!prepare_allocator(allocator_arg, &a)) return 2;
+        int ok = 1;
+        void* p = a.ops.malloc_fn(64u);
+        if (!p) {
+            ok = 0;
+        } else {
+            memset(p, 0x5A, 64u);
+            if (a.ops.usable_fn(p) < 64u) ok = 0;
+            void* q = a.ops.realloc_fn(p, 256u);
+            if (!q) {
+                a.ops.free_fn(p);
+                ok = 0;
+            } else {
+                if (((unsigned char*)q)[0] != 0x5Au) ok = 0;
+                a.ops.free_fn(q);
+            }
+        }
+        if (json) {
+            printf("{\"probe_ok\": %s, \"allocator\": ",
+                   ok ? "true" : "false");
+            print_json_string(a.name);
+            printf(", \"library\": ");
+            print_json_string(a.library);
+            printf("}\n");
+        } else {
+            printf("probe allocator=%s library=%s ok=%s\n", a.name,
+                   a.library, ok ? "true" : "false");
+        }
+        if (a.handle) dlclose(a.handle);
+        return ok ? 0 : 2;
     }
     if (operations < 100) operations = 100;
     if (operations > 5000000) operations = 5000000;
@@ -1402,7 +1685,7 @@ int main(int argc, char** argv) {
     int status = 0;
     for (int i = 0; i < alloc_count; ++i) {
         if (!execute_runs(&allocs[i], operations, frag_blocks, warmup, runs,
-                          &results[i])) {
+                          thread_counts, thread_count, &results[i])) {
             status = 3;
             break;
         }

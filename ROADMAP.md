@@ -17,7 +17,8 @@
 | 12 | Release candidate audit, security/reliability fixes, CI expansion, release docs | Done |
 | 13 | Release & distribution: source/binary packages, clean builds, checksums, checklist | Done |
 | 14 | Velocity Memory standalone allocator prototype: C ABI, size classes/TLS caches/mmap slabs, stress tests, latency/fragmentation/RSS benchmark, install/CMake/docs | Done (prototype) |
-| 15 | Further optimization modules and allocator hardening: slab reclaim (idle-slab munmap), snapshot/verify ABI v2, benchmark schema v2, tests/docs | Done (hardening; config-gated evaluation and optional isolated opt-in shim still planned) |
+| 15 | Further optimization modules and allocator hardening: slab reclaim (idle-slab munmap), snapshot/verify ABI v2, benchmark schema v2, tests/docs | Done (hardening) |
+| 16 | Isolated Memory Evaluation: config/CLI opt-in, sanitized child-process runner, isolated preload/helper evaluation, experimental opt-in shim + semantics tests, schema v3 scaling benchmark, benchmark matrix, docs | Done |
 
 ## Remaining / pending hardware validation (explicitly not claimed)
 - AMD GPU telemetry (amdgpu) on real hardware.

@@ -3,9 +3,9 @@
 Modular, low-overhead Linux gaming diagnostics and optimization framework.
 **Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
 
-Status: **0.2.0-rc2** (Phases 0–15 work in progress toward 0.3). 32/32 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 29/29.
+Status: **0.2.0-rc2** (Phases 0–16 work in progress toward 0.3). 36/36 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 33/33. The optional experimental shim build (`-DVELOCITY_BUILD_MEMORY_SHIM=ON`) adds a 37th self-test and passes 37/37.
 Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
-A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking, now with safe idle-slab reclamation, a versioned snapshot/verification ABI and repeated-run benchmarks; it does **not** replace the system allocator.
+A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking, with safe idle-slab reclamation, a versioned snapshot/verification ABI, repeated-run benchmarks and explicitly opt-in isolated child-process evaluation (`velocity memory-eval`). It does **not** replace the system allocator, and its experimental preload shim is never installed or injected automatically.
 
 ## Build
 
@@ -22,8 +22,9 @@ Targets:
 - `velocity` — CLI
 - `velocity-monitor` — real-time monitor (`--json` for JSON lines)
 - `velocity-alloc-bench` — isolated allocator benchmark helper (child-process LD_PRELOAD comparison)
-- `velocity-allocator-bench` — standalone warm-up/repeated-run latency, throughput, fragmentation, RSS and slab-reclamation benchmark (schema v2; velocity/glibc plus optional jemalloc/tcmalloc)
+- `velocity-allocator-bench` — warm-up/repeated-run latency, throughput, multithread scaling, fragmentation, RSS and slab-reclamation benchmark (schema v3; velocity/glibc plus optional jemalloc/tcmalloc/tcmalloc-minimal/mimalloc; `--probe` for isolated availability checks)
 - `libvelocityalloc.so` — standalone Velocity Memory allocator prototype (C11 ABI v2; opt-in, no interposition)
+- optional `libvelocityalloc_shim.so` — experimental `LD_PRELOAD` shim built only with `VELOCITY_BUILD_MEMORY_SHIM=ON`; never installed or auto-loaded
 - `libvelocity.so` — runtime C ABI + opt-in GLX/EGL swap instrumentation
 - `libVkLayer_velocity.so` — observational Vulkan layer
 - `velocity-alloc-bench`, `velocity-allocator-bench`, and `libvelocity_core.a`
@@ -49,6 +50,9 @@ velocity monitor --count 5          # live monitor (add --json for JSON lines)
 velocity --json report              # machine-readable JSON snapshot
 velocity cpu [--pid PID] [--perf-threads]  # per-thread CPU diagnostics, delays, migrations
 velocity memory [--pid PID]         # smaps_rollup, mappings, pressure, THP/NUMA
+velocity memory-eval status         # allocator availability/config/evaluation status
+velocity memory-eval run --velocity-memory --eval-allocators glibc,velocity,jemalloc,tcmalloc,tcmalloc-minimal \
+  --operations 300000 --frag-blocks 8192 --runs 3 --threads 1,2,4 --timeout 120
 velocity gpu                        # GPU detection + telemetry backends
 velocity frames <trace>             # frame-time/latency analysis (CSV/JSON)
 velocity benchmark --iterations 100 # internal collection overhead
@@ -87,9 +91,20 @@ LD_PRELOAD=libjemalloc.so.2 VELOCITY_BENCH_PRELOAD_ALLOCATOR=jemalloc \
   ./build/velocity-allocator-bench --allocator jemalloc --json
 ```
 The benchmark defaults to 3 repeated runs with warm-up; CLI options (`--runs`, `--warmup`,
-`--allocator`, `--operations`, `--frag-blocks`) are documented at the top of
-`src/alloc/allocator_bench.c`. Results are non-isolated host microbenchmarks, not
-application/frame-time claims.
+`--allocator`, `--operations`, `--frag-blocks`, `--threads LIST`, `--probe`, `--json`) are
+documented at the top of `src/alloc/allocator_bench.c`. Results are host microbenchmarks
+in isolated child processes for `velocity memory-eval`, not application/frame-time claims.
+
+### Isolated memory evaluation (opt-in)
+`velocity memory-eval status|run` evaluates allocators only in separate child processes and
+never changes the CLI or application process allocator. Velocity Memory is disabled by
+default; enable it explicitly per config (`[memory_evaluation] velocity_memory = true`) or
+per invocation (`--velocity-memory`, or disable with `--no-velocity-memory`). The CLI
+sanitizes the child environment (does not forward inherited `LD_PRELOAD`, `LD_LIBRARY_PATH`
+or `VELOCITY_BENCH_*`), validates absolute ELF `ET_DYN` library paths before isolated
+preloads, uses fork/execve without a shell, enforces per-child timeouts with process-group
+termination, bounds output capture and always reaps children. See `docs/ARCHITECTURE.md`
+and `TECHNICAL_DECISIONS.md` (TD-018/TD-019) for isolation and shim details.
 
 ## Implemented diagnostics
 
@@ -106,6 +121,12 @@ application/frame-time claims.
   GPU/waits only when present in trace.
 - **Optimizations (opt-in, reversible)**: low-overhead CPU collection and static query
   caching. Default diagnostics profile leaves them off and makes no system changes.
+- **Isolated memory evaluation**: `velocity memory-eval status|run` reports allocator
+  availability/configuration/shims, then benchmarks glibc, optional production allocators
+  (jemalloc via isolated preload child; tcmalloc/tcmalloc-minimal/mimalloc via validated
+  helper dlopen) and explicitly enabled Velocity Memory in separate child processes with
+  P50/P95/P99 latency, throughput, multithread scaling, RSS, usable-overhead fragmentation
+  and slab reclamation.
 - **Velocity Memory (prototype)**: standalone C11 allocator library with size classes,
   locked per-thread caches, mmap-backed slabs/large allocations, alignment/overflow checks,
   realloc with alignment preservation, double-free detection, atomic counters/gauges,
@@ -113,7 +134,8 @@ application/frame-time claims.
   thread-safe snapshot/verification APIs (`velocity_alloc_snapshot_get`,
   `velocity_alloc_verify`, `velocity_alloc_flush_thread_cache`). Available as
   `libvelocityalloc.so`; not linked into the runtime, not used as the global allocator,
-  and not yet a drop-in `malloc` replacement.
+  and not a drop-in `malloc` replacement. An experimental, separate opt-in `LD_PRELOAD`
+  shim target exists for isolated evaluation only; it is never installed or auto-injected.
 
 ## Supported vs untested hardware
 
@@ -141,19 +163,27 @@ application/frame-time claims.
 - Real OpenGL preload is validated with system Mesa GLX and EGL smoke apps (`glx_smoke`,
   `egl_smoke`), not real game titles.
 - On the tested Intel host no i915 `gt/*`/`hwmon` telemetry exists; GPU metrics report unavailable.
-- Velocity Memory is a prototype evaluated through direct API calls; it does not interpose
-  `malloc`/`free` and is not wired into applications. Slabs are reclaimed only when fully
+- Velocity Memory is a prototype evaluated through direct API calls; it does not replace the
+  process allocator and is not wired into applications. Slabs are reclaimed only when fully
   idle (no live blocks and no TLS-cached references; call `velocity_alloc_flush_thread_cache`
   or exit the owning thread); partially used slabs stay mapped and no partial-slab
   `madvise` decommit is implemented. Snapshot/verification inspect allocator metadata only
   and cannot safely validate arbitrary/unmapped pointers. Its benchmark is a local
   microbenchmark on a non-isolated host, not evidence of application or game performance gains.
+- The experimental preload shim (`VELOCITY_BUILD_MEMORY_SHIM=ON`) interposes the malloc family
+  only in an isolated child and tracks ownership through a shim-owned pointer table while
+  delegating foreign frees to glibc `__libc_*`. It passes its own semantics/selftest
+  (malloc/calloc/realloc/free/aligned, foreign pointers, early initialization, threads,
+  cross-thread frees, verification and process teardown) but glibc paths that mix interposed
+  and hidden allocation entry points are not handled; treat it as an experimental test target,
+  not a general malloc replacement, and never inject it into normal game processes.
 - No kernel modules, no clock/governor/affinity/scheduler changes, no automatic allocator
   replacement, no network telemetry.
 
 ## Testing
 See `docs/TESTING.md` for evidence categories (unit/fixture/mock/real/packaging/perf)
-and pending hardware validation. CI: `.github/workflows/ci.yml`.
+and pending hardware validation. The `memory-eval`, config, isolation, shim and benchmark
+regression tests are listed there. CI: `.github/workflows/ci.yml`.
 The sanitizer job runs `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0` for the
 preload-safe suite and a scoped `detect_leaks=1` core/CLI run (three Vulkan/Proton tests
 excluded for a leak in the third-party `libVkLayer_pacer.so`).

@@ -235,3 +235,89 @@ and ambient scheduling noise; tcmalloc/minimal and jemalloc remain faster than v
 raw single-thread latency; velocity's demonstrated Phase 15 improvement is safe idle-slab
 reclamation and lower post-free RSS while preserving correctness, not superiority over
 production allocators or guaranteed game/application gains.
+
+## Phase 16 isolated memory evaluation benchmark (Unreleased)
+Environment: CachyOS 7.4.0-1-cachyos x86_64, Intel i5-1145G7 (4C/8T), load average
+~1.7 during capture, GCC 16.2.1 Release build, non-isolated desktop. Every allocator was
+measured in its own child process via the opt-in isolated evaluation CLI (schema v3),
+with the same deterministic workload and 3 repeated measured runs per child. The matrix
+was run twice (two independent CLI invocations) to check reproducibility. No game or
+application performance is claimed.
+
+```sh
+./build/velocity --json memory-eval run \
+  --eval-allocators glibc,velocity,jemalloc,tcmalloc,tcmalloc-minimal \
+  --operations 300000 --frag-blocks 8192 --runs 3 --threads 1,2,4 \
+  --timeout 120 --velocity-memory
+```
+Each run used a sanitized child environment; `glibc` ran in a libc child, `velocity` in a
+direct-ABI child (explicit `--velocity-memory` opt-in), `jemalloc` in a validated-preload
+child, and `tcmalloc`/`tcmalloc-minimal` in helper dlopen children. `mimalloc` was not
+installed and was reported unavailable/skipped. All results below are medians of the 3 runs
+inside invocation 1; invocation 2 values are noted for key metrics to show repeatability.
+Timer overhead was 28/30/30 ns P50/P95/P99 (glibc) and 28/29/30 ns (velocity) and is
+included in per-call latency.
+
+### Latency (ns per call, median P50 / P95 / P99)
+| Allocator | malloc | free | realloc |
+|---|---|---|---|
+| glibc | 112 / 227 / 324 | 61 / 95 / 133 | 178 / 482 / 953 |
+| velocity | 109 / 134 / 178 | 81 / 92 / 119 | 63 / 433 / 757 |
+| jemalloc | 31 / 47 / 108 | 39 / 56 / 131 | 73 / 331 / 890 |
+| tcmalloc | 41 / 56 / 80 | 36 / 45 / 57 | 43 / 290 / 663 |
+| tcmalloc-minimal | 39 / 55 / 76 | 36 / 47 / 57 | 45 / 279 / 557 |
+
+Invocation 2 medians were consistent: glibc malloc 112/227/317, free 61/95/133, realloc
+179/492/943; velocity malloc 109/135/175, free 81/92/115, realloc 63/444/781; jemalloc
+malloc 31/43/108, free 39/49/118, realloc 73/302/650; tcmalloc malloc 41/55/82, free
+36/45/55, realloc 41/302/602; tcmalloc-minimal malloc 39/54/81, free 36/46/59, realloc
+43/300/672. Velocity's low malloc P50/P95 and realloc P50 are partly offset by slower free
+P50 than production allocators.
+
+### Throughput and multithread scaling
+Measured in the same child, single timer pair around each workload; scaling is total
+allocator calls/sec divided by the 1-thread value for the same allocator.
+
+| Allocator | Logical ops/s (inv 1) | Allocator calls/s | ns/call | Scaling 1T/2T/4T | Logical ops/s (inv 2) |
+|---|---|---|---|---|---|
+| glibc | 10,700,484 | 10,718,747 | 93.29 | 1.00 / 1.42 / 3.04 | 11,134,739 |
+| velocity | 16,470,032 | 16,498,141 | 60.61 | 1.00 / 0.94 / 1.23 | 16,281,387 |
+| jemalloc | 32,225,544 | 32,280,543 | 30.98 | 1.00 / 1.17 / 2.29 | 34,645,497 |
+| tcmalloc | 42,181,634 | 42,253,624 | 23.67 | 1.00 / 1.36 / 2.60 | 45,272,188 |
+| tcmalloc-minimal | 49,540,160 | 49,624,709 | 20.15 | 1.00 / 1.93 / 2.52 | 44,034,267 |
+
+Scaling captures the harness workload and host contention; velocity currently shows weak
+multithread scaling (1.23x at 4 threads) while production allocators reach ~2.3-3.0x. The
+4C/8T mobile CPU and non-isolated desktop limit interpretation beyond relative sanity checks.
+
+### Fragmentation, RSS and Velocity slab reclamation
+Fragmentation phase: 8,192 random blocks (16–4,097 B), free every other block, allocate filler
+blocks; values are medians captured while remaining blocks are live and after free/flush.
+VmHWM fields are process-lifetime high-water marks; per-run RSS is the meaningful retention
+comparison here.
+
+| Allocator | Requested live bytes | Usable bytes | Usable overhead | RSS before kB | RSS at peak kB | RSS after free kB | VmHWM peak/final kB |
+|---|---|---|---|---|---|---|---|
+| glibc | 8,646,148 | 8,692,784 | 1.005394 | 18,844 | 18,976 | 18,972 | 19,796 / 23,384 |
+| velocity | 8,646,148 | 9,361,552 | 1.082743 | 2,884 | 22,388 | 2,884 | 22,656 / 22,656 |
+| jemalloc | 8,646,148 | 9,361,552 | 1.082743 | 26,768 | 28,252 | 28,252 | 28,252 / 28,196 |
+| tcmalloc | 8,646,148 | 9,246,336 | 1.069417 | 27,456 | 27,632 | 27,632 | 30,284 / 31,672 |
+| tcmalloc-minimal | 8,646,148 | 9,246,336 | 1.069417 | 26,996 | 27,172 | 27,172 | 29,744 / 31,212 |
+
+Velocity slab accounting in invocation 1: 309 slabs / 20,250,624 bytes at peak, 309 slabs /
+20,250,624 bytes reclaimed in the fragmentation phase (reclamation ratio 1.0), 0 slabs /
+0 retained bytes after free+flush (retention ratio 0.0), 256 cached blocks at peak -> 0 after
+flush; `verify_ok=true` on every run. Across both invocations, velocity RSS after free was
+2,880–2,884 kB versus glibc 18,968–18,972 kB; jemalloc/tcmalloc-minimal/tcmalloc retained
+27–28 MB in this workload. The production allocators' RSS includes their loaded shared
+libraries; absolute RSS is not a pure heap comparison. Velocity's higher usable overhead
+(1.0827) is the tradeoff for 16-byte class granularity and header accounting.
+
+### Stability and interpretation constraints
+- Both independent CLI invocations produced 3/3 successful runs per allocator
+  (`glibc`, `velocity`, `jemalloc`, `tcmalloc`, `tcmalloc-minimal`), all `verify_ok=true`,
+  with consistent medians (see invocation 2 values above).
+- Workloads are single-host microbenchmarks with timer overhead included, ambient desktop
+  load, and a synthetic random allocation pattern; they are not real game/engine traces.
+- Velocity Memory remains an opt-in prototype; no automatic allocator replacement occurs.
+  The experimental preload shim is not used by this benchmark matrix or installed.

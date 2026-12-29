@@ -20,6 +20,14 @@ struct Options {
     int count = 0;
     int iterations = 100;
     int pid = 0;
+    bool memory_velocity_set = false;
+    bool memory_velocity = false;
+    int eval_operations = 0;
+    int eval_frag_blocks = 0;
+    int eval_runs = 0;
+    std::string eval_threads;
+    int eval_timeout = 0;
+    std::string eval_allocators;
     bool help = false;
     bool version = false;
     std::vector<std::string> positional;
@@ -34,6 +42,8 @@ int command_report(const Options& opts, const Config& cfg);
 int command_benchmark(const Options& opts, const Config& cfg);
 int command_cpu(const Options& opts, const Config& cfg);
 int command_memory(const Options& opts, const Config& cfg);
+int command_memory_eval(const Options& opts, const Config& cfg,
+                        const std::string& cfg_source);
 int command_gpu(const Options& opts, const Config& cfg);
 int command_frames(const Options& opts, const Config& cfg);
 int command_config(const Options& opts);

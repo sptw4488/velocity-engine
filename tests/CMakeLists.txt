@@ -30,6 +30,30 @@ add_test(NAME cli_opt_bench_smoke COMMAND velocity --json benchmark --compare-op
 add_test(NAME cli_modes_bench_smoke COMMAND velocity --json benchmark --modes --iterations 20)
 add_test(NAME cli_alloc_bench_smoke COMMAND velocity --json benchmark --allocators --iterations 2000)
 
+add_executable(test_memory_eval test_memory_eval.cpp)
+target_link_libraries(test_memory_eval PRIVATE velocity_core ${CMAKE_DL_LIBS})
+target_compile_definitions(test_memory_eval PRIVATE
+  VELOCITY_TEST_ALLOCATOR_BENCH="$<TARGET_FILE:velocity-allocator-bench>")
+add_test(NAME memory_eval_unit COMMAND test_memory_eval)
+add_test(NAME cli_memory_eval_status
+  COMMAND velocity --json memory-eval status)
+add_test(NAME cli_memory_eval_run_smoke
+  COMMAND velocity --json memory-eval run --eval-allocators glibc
+    --operations 2000 --frag-blocks 128 --runs 1 --threads 1 --timeout 60)
+add_test(NAME cli_memory_eval_velocity_disabled
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_memory_eval.sh
+    $<TARGET_FILE:velocity> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/memory_eval.conf)
+
+if(TARGET velocity_alloc_shim)
+  add_executable(shim_selftest shim_selftest.c)
+  target_link_libraries(shim_selftest PRIVATE velocity_alloc Threads::Threads)
+  target_compile_options(shim_selftest PRIVATE -fno-builtin)
+  add_test(NAME shim_semantics
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_shim.sh
+      $<TARGET_FILE:velocity_alloc_shim> $<TARGET_FILE:shim_selftest>)
+  set_tests_properties(shim_semantics PROPERTIES LABELS "unit;allocator;shim")
+endif()
+
 add_library(fake_gl SHARED fake_gl.c)
 set_target_properties(fake_gl PROPERTIES OUTPUT_NAME fakegl)
 
@@ -123,9 +147,11 @@ set_tests_properties(alloc_unit PROPERTIES LABELS "unit;allocator")
 set_tests_properties(alloc_bench_smoke alloc_bench_glibc_smoke PROPERTIES LABELS "perf;allocator")
 foreach(t cli_config_validate cli_config_invalid cli_profile_list cli_doctor_json cli_report_json
     cli_monitor_smoke cli_benchmark_smoke cli_cpu_smoke cli_cpu_thread_perf_smoke cli_memory_smoke
-    cli_gpu_smoke cli_frames_smoke cli_opt_bench_smoke cli_modes_bench_smoke cli_alloc_bench_smoke cli_monitor_json)
+    cli_gpu_smoke cli_frames_smoke cli_opt_bench_smoke cli_modes_bench_smoke cli_alloc_bench_smoke cli_monitor_json
+    cli_memory_eval_status cli_memory_eval_run_smoke cli_memory_eval_velocity_disabled)
   set_tests_properties(${t} PROPERTIES LABELS "cli;integration")
 endforeach()
+set_tests_properties(memory_eval_unit PROPERTIES LABELS "unit;allocator")
 set_tests_properties(preload_gl_safety PROPERTIES LABELS "mock;preload")
 set_tests_properties(real_gl_preload_env_isolation PROPERTIES LABELS "mock;script;preload")
 set_tests_properties(runtime_abi PROPERTIES LABELS "compile;abi")

@@ -25,3 +25,8 @@ perf_counters = false
 enabled = false
 low_overhead_collector = false
 cache_static_queries = false
+
+# Explicit opt-in for isolated `velocity memory-eval` child workloads only.
+# This never replaces the CLI or application process allocator.
+[memory_evaluation]
+velocity_memory = false

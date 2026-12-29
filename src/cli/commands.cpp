@@ -8,6 +8,7 @@
 #include "velocity/json.h"
 #include "velocity/log.h"
 #include "velocity/memory.h"
+#include "velocity/memory_eval.h"
 #include "velocity/monitor.h"
 #include "velocity/platform.h"
 #include "velocity/profiles.h"
@@ -230,6 +231,24 @@ bool parse_args(int argc, char** argv, Options& out, std::string& error) {
         } else if (take_int("--iterations", out.iterations)) {
             // handled
         } else if (take_int("--pid", out.pid)) {
+            // handled
+        } else if (a == "--velocity-memory" || a == "--enable-velocity-memory") {
+            out.memory_velocity_set = true;
+            out.memory_velocity = true;
+        } else if (a == "--no-velocity-memory" || a == "--disable-velocity-memory") {
+            out.memory_velocity_set = true;
+            out.memory_velocity = false;
+        } else if (take_int("--operations", out.eval_operations)) {
+            // handled
+        } else if (take_int("--frag-blocks", out.eval_frag_blocks)) {
+            // handled
+        } else if (take_int("--runs", out.eval_runs)) {
+            // handled
+        } else if (take_value("--threads", out.eval_threads)) {
+            // handled
+        } else if (take_int("--timeout", out.eval_timeout)) {
+            // handled
+        } else if (take_value("--eval-allocators", out.eval_allocators)) {
             // handled
         } else if (a == "--help" || a == "-h") {
             out.help = true;
@@ -808,6 +827,436 @@ int command_benchmark(const Options& opts, const Config& cfg) {
     return 0;
 }
 
+int command_memory_eval(const Options& opts, const Config& cfg,
+                        const std::string& cfg_source) {
+    std::string sub = "status";
+    if (opts.positional.size() >= 2) sub = opts.positional[1];
+    if (sub != "status" && sub != "run") {
+        std::fprintf(stderr,
+                     "usage: velocity memory-eval [status|run] "
+                     "[--velocity-memory|--no-velocity-memory] [--eval-allocators LIST] "
+                     "[--operations N] [--frag-blocks N] [--runs N] [--threads N] "
+                     "[--timeout SEC]\n");
+        return 2;
+    }
+    const bool cfg_enabled = cfg.velocity_memory_evaluation;
+    const bool effective_enabled =
+        opts.memory_velocity_set ? opts.memory_velocity : cfg_enabled;
+    const std::string config_source =
+        opts.memory_velocity_set ? "cli-override" : cfg_source;
+    const std::string override_state =
+        opts.memory_velocity_set ? (opts.memory_velocity ? "enabled" : "disabled")
+                                 : "none";
+    const std::string helper = find_memory_eval_helper();
+    std::vector<AllocatorAvailability> allocators =
+        probe_memory_allocators(helper, effective_enabled);
+
+    auto append_config_json = [&](std::ostringstream& o) {
+        o << "  \"configuration\": {\n"
+          << "    \"source\": " << json_string(config_source) << ",\n"
+          << "    \"config_velocity_memory\": "
+          << json_bool(cfg_enabled) << ",\n"
+          << "    \"effective_velocity_memory\": "
+          << json_bool(effective_enabled) << ",\n"
+          << "    \"cli_override\": " << json_string(override_state) << "\n"
+          << "  },\n";
+    };
+    auto append_allocators_json = [&](std::ostringstream& o,
+                                      bool comma_after) {
+        o << "  \"allocators\": [\n";
+        for (size_t i = 0; i < allocators.size(); ++i) {
+            const auto& a = allocators[i];
+            o << "    {\"name\": " << json_string(a.name)
+              << ", \"mode\": " << json_string(a.mode)
+              << ", \"library\": " << json_string(a.library)
+              << ", \"available\": " << json_bool(a.available)
+              << ", \"enabled\": " << json_bool(a.enabled)
+              << ", \"status\": " << json_string(a.status)
+              << ", \"reason\": " << json_string(a.reason) << "}"
+              << (i + 1 < allocators.size() ? "," : "") << "\n";
+        }
+        o << "  ]" << (comma_after ? "," : "") << "\n";
+    };
+    auto append_isolation_json = [&](std::ostringstream& o) {
+        o << "  \"process_allocator_replaced\": false,\n"
+          << "  \"isolation\": {\n"
+          << "    \"workloads_in_child_processes\": true,\n"
+          << "    \"inherited_ld_preload_forwarded\": false,\n"
+          << "    \"validated_library_paths\": true,\n"
+          << "    \"child_environment_allowlist\": "
+             "[\"PATH\", \"LC_ALL\", \"LANG\", \"ASAN_OPTIONS\", "
+             "\"UBSAN_OPTIONS\", \"LSAN_OPTIONS\", \"MSAN_OPTIONS\"]\n"
+          << "  },\n"
+          << "  \"experimental_preload_shim\": {\n"
+          << "    \"auto_injected\": false,\n"
+          << "    \"status\": \"disabled_by_default\",\n"
+          << "    \"note\": \"Separate CMake opt-in target "
+             "(VELOCITY_BUILD_MEMORY_SHIM=ON); never installed or "
+             "auto-preloaded by normal commands\"\n"
+          << "  },\n"
+          << "  \"helper\": {\"path\": " << json_string(helper)
+          << ", \"available\": " << json_bool(!helper.empty()) << "}";
+    };
+
+    if (sub == "status") {
+        if (opts.json) {
+            std::ostringstream o;
+            o << "{\n"
+              << "  \"evaluation\": \"isolated_memory_allocator_evaluation\",\n"
+              << "  \"mode\": \"status\",\n";
+            append_config_json(o);
+            append_isolation_json(o);
+            o << ",\n";
+            append_allocators_json(o, false);
+            o << "}\n";
+            std::fputs(o.str().c_str(), stdout);
+            return 0;
+        }
+        std::printf("Isolated memory evaluation status\n");
+        std::printf("  configuration: [memory_evaluation] velocity_memory = %s "
+                    "(effective: %s; source: %s; cli override: %s)\n",
+                    cfg_enabled ? "true" : "false",
+                    effective_enabled ? "enabled" : "disabled",
+                    config_source.c_str(), override_state.c_str());
+        std::printf("  process allocator replacement: never (this process keeps its allocator)\n");
+        std::printf("  helper: %s (%s)\n",
+                    helper.empty() ? "(not found)" : helper.c_str(),
+                    helper.empty() ? "unavailable" : "available");
+        std::printf("  experimental preload shim: disabled by default, never auto-injected\n");
+        std::printf("  %-18s %-18s %-10s %-8s %-12s %s\n",
+                    "ALLOCATOR", "MODE", "AVAILABLE", "ENABLED", "STATUS", "DETAIL");
+        for (const auto& a : allocators) {
+            std::printf("  %-18s %-18s %-10s %-8s %-12s %s\n",
+                        a.name.c_str(), a.mode.c_str(),
+                        a.available ? "yes" : "no",
+                        a.enabled ? "yes" : "no", a.status.c_str(),
+                        (a.reason.empty() ? a.library : a.reason).c_str());
+        }
+        return 0;
+    }
+
+    if (opts.eval_operations < 0 || opts.eval_frag_blocks < 0 ||
+        opts.eval_runs < 0 || opts.eval_timeout < 0) {
+        std::fprintf(stderr, "memory-eval: numeric options must be positive\n");
+        return 2;
+    }
+    long operations = opts.eval_operations > 0 ? opts.eval_operations : 100000;
+    if (operations < 100) operations = 100;
+    if (operations > 5000000) operations = 5000000;
+    long frag_blocks =
+        opts.eval_frag_blocks > 0 ? opts.eval_frag_blocks : 4096;
+    if (frag_blocks < 4) frag_blocks = 4;
+    if (frag_blocks > 1000000) frag_blocks = 1000000;
+    int runs = opts.eval_runs > 0 ? opts.eval_runs : 3;
+    if (runs < 1) runs = 1;
+    if (runs > 20) runs = 20;
+    int timeout_seconds =
+        opts.eval_timeout > 0 ? opts.eval_timeout : 120;
+    if (timeout_seconds < 1) timeout_seconds = 1;
+    if (timeout_seconds > 3600) timeout_seconds = 3600;
+    std::string threads_arg = "1,2,4";
+    if (!opts.eval_threads.empty()) {
+        std::vector<std::string> parsed_threads;
+        size_t pos = 0;
+        while (pos <= opts.eval_threads.size()) {
+            size_t comma = opts.eval_threads.find(',', pos);
+            if (comma == std::string::npos) comma = opts.eval_threads.size();
+            std::string token = opts.eval_threads.substr(pos, comma - pos);
+            size_t b = token.find_first_not_of(" \t");
+            size_t e = token.find_last_not_of(" \t");
+            token = (b == std::string::npos) ? "" : token.substr(b, e - b + 1);
+            if (!token.empty()) {
+                char* end = nullptr;
+                long v = std::strtol(token.c_str(), &end, 10);
+                if (!end || *end != '\0' || v < 1 || v > 32) {
+                    std::fprintf(stderr,
+                                 "memory-eval: invalid --threads entry '%s' "
+                                 "(expected 1..32)\n",
+                                 token.c_str());
+                    return 2;
+                }
+                if (std::find(parsed_threads.begin(), parsed_threads.end(),
+                              token) == parsed_threads.end()) {
+                    parsed_threads.push_back(token);
+                }
+            }
+            if (comma == opts.eval_threads.size()) break;
+            pos = comma + 1;
+        }
+        if (parsed_threads.empty()) {
+            std::fprintf(stderr,
+                         "memory-eval: --threads requires a value\n");
+            return 2;
+        }
+        if (parsed_threads.size() > 8u) {
+            std::fprintf(stderr,
+                         "memory-eval: --threads accepts at most 8 entries\n");
+            return 2;
+        }
+        threads_arg.clear();
+        for (size_t i = 0; i < parsed_threads.size(); ++i) {
+            if (i) threads_arg += ",";
+            threads_arg += parsed_threads[i];
+        }
+    }
+
+    const std::vector<std::string> known = {
+        "glibc", "velocity", "jemalloc", "tcmalloc",
+        "tcmalloc-minimal", "mimalloc"};
+    std::vector<std::string> requested;
+    if (!opts.eval_allocators.empty()) {
+        size_t pos = 0;
+        while (pos <= opts.eval_allocators.size()) {
+            size_t comma = opts.eval_allocators.find(',', pos);
+            if (comma == std::string::npos) comma = opts.eval_allocators.size();
+            std::string token = opts.eval_allocators.substr(pos, comma - pos);
+            size_t b = token.find_first_not_of(" \t");
+            size_t e = token.find_last_not_of(" \t");
+            token = (b == std::string::npos) ? "" : token.substr(b, e - b + 1);
+            if (!token.empty()) {
+                if (std::find(known.begin(), known.end(), token) ==
+                    known.end()) {
+                    std::fprintf(stderr,
+                                 "memory-eval: unknown allocator '%s'\n",
+                                 token.c_str());
+                    return 2;
+                }
+                requested.push_back(token);
+            }
+            if (comma == opts.eval_allocators.size()) break;
+            pos = comma + 1;
+        }
+        if (requested.empty()) {
+            std::fprintf(stderr,
+                         "memory-eval: --eval-allocators requires a name\n");
+            return 2;
+        }
+        if (effective_enabled == false &&
+            std::find(requested.begin(), requested.end(), "velocity") !=
+                requested.end()) {
+            std::fprintf(stderr,
+                         "memory-eval: Velocity Memory evaluation is disabled; "
+                         "pass --velocity-memory or set "
+                         "[memory_evaluation] velocity_memory = true\n");
+            return 2;
+        }
+    }
+
+    const auto find_availability =
+        [&](const std::string& name) -> const AllocatorAvailability* {
+        for (const auto& a : allocators) {
+            if (a.name == name) return &a;
+        }
+        return nullptr;
+    };
+
+    struct RunOutcome {
+        std::string name;
+        std::string mode;
+        std::string library;
+        bool ok = false;
+        long pid = 0;
+        int exit_code = -1;
+        int term_signal = 0;
+        bool timed_out = false;
+        std::string error;
+        std::string benchmark_json;
+        std::string human_out;
+    };
+    struct Skipped {
+        std::string name;
+        std::string reason;
+    };
+    std::vector<RunOutcome> results;
+    std::vector<Skipped> skipped;
+
+    auto run_candidate = [&](const AllocatorAvailability& a) {
+        RunOutcome r;
+        r.name = a.name;
+        r.mode = a.mode;
+        r.library = a.library;
+        std::string preload_path;
+        std::string preload_allocator;
+        std::string preload_lib;
+        if (a.name == "jemalloc") {
+            preload_path = a.library;
+            preload_allocator = "jemalloc";
+            preload_lib = a.library;
+            size_t slash = a.library.find_last_of('/');
+            if (slash != std::string::npos) {
+                preload_lib = a.library.substr(slash + 1);
+            }
+        }
+        std::vector<std::string> env;
+        std::string env_error;
+        if (!build_isolated_child_env(preload_path, preload_allocator,
+                                      preload_lib, env, env_error)) {
+            r.error = "invalid child environment: " + env_error;
+            return r;
+        }
+        std::vector<std::string> args = {
+            "--allocator", a.name,
+            "--operations", std::to_string(operations),
+            "--frag-blocks", std::to_string(frag_blocks),
+            "--runs", std::to_string(runs),
+            "--threads", threads_arg};
+        if (opts.json) args.push_back("--json");
+        MemoryEvalChildResult child;
+        bool ran = run_isolated_child(helper, args, env, timeout_seconds,
+                                      child);
+        r.pid = child.pid;
+        r.exit_code = child.exit_code;
+        r.term_signal = child.term_signal;
+        r.timed_out = child.timed_out;
+        if (!ran || !child.ok) {
+            r.error = child.error;
+            if (r.error.empty()) r.error = "child evaluation failed";
+            return r;
+        }
+        if (opts.json) {
+            size_t b = child.out.find_first_not_of(" \t\r\n");
+            size_t e = child.out.find_last_not_of(" \t\r\n");
+            if (b == std::string::npos || e == std::string::npos ||
+                child.out[b] != '{' || child.out[e] != '}') {
+                r.error = "child returned non-JSON benchmark output";
+                return r;
+            }
+            r.benchmark_json = child.out.substr(b, e - b + 1);
+        } else {
+            r.human_out = child.out;
+        }
+        r.ok = true;
+        return r;
+    };
+
+    if (!requested.empty()) {
+        for (const auto& name : requested) {
+            const AllocatorAvailability* a = find_availability(name);
+            if (!a) {
+                RunOutcome r;
+                r.name = name;
+                r.error = "allocator availability entry missing";
+                results.push_back(std::move(r));
+                continue;
+            }
+            if (!a->available) {
+                RunOutcome r;
+                r.name = a->name;
+                r.mode = a->mode;
+                r.library = a->library;
+                r.error = a->reason.empty() ? "allocator unavailable"
+                                            : a->reason;
+                results.push_back(std::move(r));
+                continue;
+            }
+            if (!a->enabled) {
+                skipped.push_back({a->name, a->reason});
+                continue;
+            }
+            results.push_back(run_candidate(*a));
+        }
+    } else {
+        for (const auto& a : allocators) {
+            if (!a.available) {
+                skipped.push_back({a.name, a.reason});
+                continue;
+            }
+            if (!a.enabled) {
+                skipped.push_back({a.name, a.reason});
+                continue;
+            }
+            results.push_back(run_candidate(a));
+        }
+    }
+
+    size_t ok_count = 0;
+    for (const auto& r : results) {
+        if (r.ok) ++ok_count;
+    }
+    int exit_code = ok_count > 0 ? 0 : 1;
+
+    if (opts.json) {
+        std::ostringstream o;
+        o << "{\n"
+          << "  \"evaluation\": \"isolated_memory_allocator_evaluation\",\n"
+          << "  \"mode\": \"run\",\n";
+        append_config_json(o);
+        append_isolation_json(o);
+        o << ",\n";
+        append_allocators_json(o, true);
+        o << "  \"parameters\": {\n"
+          << "    \"operations\": " << operations << ",\n"
+          << "    \"frag_blocks\": " << frag_blocks << ",\n"
+          << "    \"runs\": " << runs << ",\n"
+          << "    \"threads\": " << json_string(threads_arg) << ",\n"
+          << "    \"timeout_seconds\": " << timeout_seconds << "\n"
+          << "  },\n";
+        o << "  \"skipped\": [\n";
+        for (size_t i = 0; i < skipped.size(); ++i) {
+            o << "    {\"name\": " << json_string(skipped[i].name)
+              << ", \"reason\": " << json_string(skipped[i].reason) << "}"
+              << (i + 1 < skipped.size() ? "," : "") << "\n";
+        }
+        o << "  ],\n";
+        o << "  \"results\": [\n";
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& r = results[i];
+            o << "    {\n"
+              << "      \"allocator\": " << json_string(r.name) << ",\n"
+              << "      \"mode\": " << json_string(r.mode) << ",\n"
+              << "      \"library\": " << json_string(r.library) << ",\n"
+              << "      \"ok\": " << json_bool(r.ok) << ",\n"
+              << "      \"pid\": " << r.pid << ",\n"
+              << "      \"exit_code\": " << r.exit_code << ",\n"
+              << "      \"term_signal\": " << r.term_signal << ",\n"
+              << "      \"timed_out\": " << json_bool(r.timed_out) << ",\n"
+              << "      \"error\": " << json_string(r.error) << ",\n"
+              << "      \"benchmark\": ";
+            if (r.ok) {
+                o << r.benchmark_json;
+            } else {
+                o << "null";
+            }
+            o << "\n    }" << (i + 1 < results.size() ? "," : "") << "\n";
+        }
+        o << "  ]\n}\n";
+        std::fputs(o.str().c_str(), stdout);
+        return exit_code;
+    }
+
+    std::printf("Isolated memory allocator evaluation (child process per allocator)\n");
+    std::printf("  configuration: [memory_evaluation] velocity_memory = %s "
+                "(effective: %s; source: %s)\n",
+                cfg_enabled ? "true" : "false",
+                effective_enabled ? "enabled" : "disabled",
+                config_source.c_str());
+    std::printf("  helper: %s\n",
+                helper.empty() ? "(not found)" : helper.c_str());
+    std::printf("  process allocator replacement: never\n");
+    std::printf("  parameters: operations=%ld frag_blocks=%ld runs=%d threads=%s timeout=%ds\n",
+                operations, frag_blocks, runs, threads_arg.c_str(),
+                timeout_seconds);
+    for (const auto& s : skipped) {
+        std::printf("  skipped %s: %s\n", s.name.c_str(), s.reason.c_str());
+    }
+    for (const auto& r : results) {
+        std::printf("\n[%s] mode=%s status=%s pid=%ld exit=%d signal=%d timeout=%s\n",
+                    r.name.c_str(), r.mode.c_str(), r.ok ? "ok" : "failed",
+                    r.pid, r.exit_code, r.term_signal,
+                    r.timed_out ? "yes" : "no");
+        if (!r.ok) {
+            std::printf("  error: %s\n", r.error.c_str());
+            continue;
+        }
+        std::istringstream in(r.human_out);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::printf("  %s\n", line.c_str());
+        }
+    }
+    return exit_code;
+}
+
 int command_config(const Options& opts) {
     if (opts.positional.size() < 2) {
         std::fprintf(stderr, "usage: velocity config show|validate [--config PATH]\n");
@@ -840,7 +1289,8 @@ int command_config(const Options& opts) {
               << "  \"perf_counters\": " << json_bool(cfg.perf_counters) << ",\n"
               << "  \"optimization_enabled\": " << json_bool(cfg.optimization_enabled) << ",\n"
               << "  \"opt_low_overhead_collector\": " << json_bool(cfg.opt_low_overhead_collector) << ",\n"
-              << "  \"opt_cache_static_queries\": " << json_bool(cfg.opt_cache_static_queries) << "\n"
+              << "  \"opt_cache_static_queries\": " << json_bool(cfg.opt_cache_static_queries) << ",\n"
+              << "  \"velocity_memory_evaluation\": " << json_bool(cfg.velocity_memory_evaluation) << "\n"
               << "}}\n";
             std::fputs(o.str().c_str(), stdout);
             return 0;
@@ -1277,6 +1727,9 @@ void print_help() {
         "    --modes              Compare off vs diagnostics vs opt-in optimized overhead\n"
         "  cpu [--pid PID] [--perf-threads]  Per-thread CPU diagnostics and scheduling delays\n"
         "  memory [--pid PID]     Memory diagnostics (smaps_rollup, mappings, pressure)\n"
+        "  memory-eval [status|run]  Isolated child-process allocator evaluation\n"
+        "    --velocity-memory / --no-velocity-memory  Override config for this command only\n"
+        "    --eval-allocators LIST  Subset of glibc,velocity,jemalloc,tcmalloc,tcmalloc-minimal,mimalloc\n"
         "  gpu                    GPU detection and telemetry backends\n"
         "  frames <trace>         Analyze frame-time/latency trace (CSV or JSON)\n"
         "  profile list           List built-in profiles\n"
@@ -1328,6 +1781,7 @@ int run(int argc, char** argv) {
     if (command == "benchmark") return command_benchmark(opts, cfg);
     if (command == "cpu") return command_cpu(opts, cfg);
     if (command == "memory") return command_memory(opts, cfg);
+    if (command == "memory-eval") return command_memory_eval(opts, cfg, source);
     if (command == "gpu") return command_gpu(opts, cfg);
     if (command == "frames") return command_frames(opts, cfg);
     if (command == "monitor") return run_monitor(cfg, opts.interval_ms, opts.count, opts.json);

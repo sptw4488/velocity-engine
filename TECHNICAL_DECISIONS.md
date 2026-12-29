@@ -89,3 +89,36 @@ as process-lifetime high-water marks. Optional allocators are loaded into the be
 process only (dlopen for tcmalloc/mimalloc; explicit `LD_PRELOAD` benchmark hint for jemalloc
 when initial-exec TLS blocks dlopen). This remains a non-isolated host microbenchmark and is
 never presented as guaranteed application/frame-time gains.
+
+## TD-018 Isolated memory evaluation orchestration
+`velocity memory-eval` is an explicit opt-in evaluation interface; it never replaces the
+parent CLI allocator. `[memory_evaluation] velocity_memory` defaults false and CLI
+`--velocity-memory`/`--no-velocity-memory` override it for one invocation. Allocator
+availability and workloads run in fresh fork/execve children (no shell) launched from the
+co-located `velocity-allocator-bench` helper. Children receive a minimal allowlisted
+environment (PATH/locale/sanitizer options); inherited LD_PRELOAD, LD_LIBRARY_PATH and
+VELOCITY_BENCH_* are dropped. Preload/preload labels are validated; optional library paths
+must resolve to regular absolute 64-bit ELF ET_DYN objects matching the host machine.
+Children get their own process group, 4 MiB bounded output capture, per-child timeout with
+group SIGKILL and unconditional reaping; failures degrade to per-allocator error/skipped
+entries while the parent continues. Parent allocator identity and environment are asserted
+unchanged in unit tests.
+
+## TD-019 Experimental preload shim boundary
+The `LD_PRELOAD` malloc shim is a separate CMake opt-in target
+(`VELOCITY_BUILD_MEMORY_SHIM=ON`, default OFF), never installed and never loaded by normal
+commands/tests/games. It forwards the malloc family to Velocity Memory, tracks shim-owned
+pointers in a hash table allocated via glibc `__libc_malloc`, delegates unowned/foreign
+pointers to `__libc_*`, and uses a TLS recursion guard plus synchronized table for threads.
+It exists solely to test isolated preload semantics; because glibc can mix hidden and
+interposed allocation paths, it is documented as experimental/disabled by default rather
+than a general replacement.
+
+## TD-020 Isolated benchmark schema v3
+`velocity-allocator-bench` schema v3 keeps schema v2 measured fields and adds `--probe`,
+comma-separated `--threads LIST` scaling phases (worker start gate; per-thread deterministic
+seeds; `allocator_calls_per_sec`, `logical_ops_per_sec`, `elapsed_ns`,
+`scaling_vs_1_thread`) and additive `scaling` JSON/human fields. `memory-eval run` runs one
+fresh child per allocator; jemalloc uses validated isolated preload, tcmalloc/mimalloc use
+helper dlopen, velocity runs directly against its C ABI in the child, and results remain
+single-host microbenchmarks without game-performance claims.

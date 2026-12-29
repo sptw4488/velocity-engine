@@ -64,8 +64,19 @@
   separated `--allocator` runs share one process heap. Explicit `LD_PRELOAD` is needed for
   jemalloc when initial-exec TLS blocks dlopen (benchmark process only). Results are not
   application performance claims or allocator superiority evidence.
-- No config/CLI switch exists yet to select Velocity Memory for an application, and no
-  isolated opt-in preload shim is implemented; those remain planned after standalone evidence.
+- `[memory_evaluation] velocity_memory` / `velocity memory-eval` is an isolated evaluation
+  interface only; it does not select Velocity Memory for applications or replace the CLI
+  process allocator.
+- Experimental preload shim (`libvelocityalloc_shim.so`, built only with
+  `VELOCITY_BUILD_MEMORY_SHIM=ON`, never installed or auto-injected) passes its own
+  malloc/calloc/realloc/free/aligned, foreign-pointer, early-init, thread/cross-thread,
+  verification and teardown self-test. It remains experimental because glibc can allocate
+  through hidden non-interposed paths and free through interposed paths (or vice versa);
+  the shim is not a general malloc replacement and must not be injected into normal games.
+- Isolated `memory-eval` benchmarks are synthetic single-host microbenchmarks with timer
+  overhead and ambient load; velocity multithread scaling (1.23x at 4 threads on the host)
+  and raw latency remain behind production allocators. No game/application performance
+  claim is made.
 
 ## Platform behavior
 - PSI (`/proc/pressure/*`) unavailable on the host; reported unavailable.

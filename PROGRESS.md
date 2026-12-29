@@ -235,3 +235,68 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   partial-slab decommit); no config/CLI evaluation switch or isolated preload shim yet;
   verification validates allocator metadata only; benchmark timings include timer overhead
   and are single-host non-isolated.
+
+## Session 12 — Phase 16: Isolated Memory Evaluation
+- Config/CLI opt-in: added `[memory_evaluation] velocity_memory = false` to
+  `include/velocity/config.h`, `src/core/config.cpp`, `config/velocity.conf.example` with
+  strict section/boolean validation and serialization; `config show --json` exposes
+  `velocity_memory_evaluation`. CLI override `--velocity-memory` / `--no-velocity-memory`
+  applies to `memory-eval` only. Normal diagnostics and application behavior unchanged.
+- New `include/velocity/memory_eval.h` + `src/core/memory_eval.cpp`:
+  - helper discovery beside `/proc/self/exe`;
+  - absolute canonical ELF64 `ET_DYN` host-machine library validation;
+  - standard-directory discovery for jemalloc/tcmalloc/tcmalloc-minimal/mimalloc;
+  - sanitized child environment allowlist (`PATH`, `LC_ALL`, `LANG`, sanitizer options);
+    inherited `LD_PRELOAD`, `LD_LIBRARY_PATH`, `VELOCITY_BENCH_*` never forwarded;
+  - no-shell fork/execve child runner with new process group, 4 MiB bounded output capture,
+    timeout process-group `SIGKILL`, mandatory reaping, nonzero-exit/signal/missing-exec
+    error reporting;
+  - per-candidate `--probe` availability orchestration; velocity disabled unless opted in.
+- New CLI `velocity memory-eval status|run`:
+  - status reports configuration source/effective enable state, isolation metadata,
+    experimental shim status (`auto_injected=false`), helper path, and per-allocator
+    availability/mode/status/reason in text and JSON;
+  - run accepts `--eval-allocators LIST`, `--operations`, `--frag-blocks`, `--runs`,
+    comma-separated `--threads LIST`, `--timeout`; runs one isolated child per selected
+    allocator; per-allocator failures/timeouts/unavailability are reported without affecting
+    the parent or other children; parent allocator/environment never changed.
+- `velocity-allocator-bench` schema v3: added `--probe`, `--threads LIST` scaling phase with
+  worker start gate and per-thread deterministic seeds (zero seed guarded), additive
+  `scaling` JSON/human fields and logical-ops/calls-per-sec metrics; existing measured
+  fields and behavior preserved.
+- Experimental isolated shim (`VELOCITY_BUILD_MEMORY_SHIM=ON`, default OFF):
+  `src/alloc/alloc_shim.c` interposes malloc family with Velocity Memory backend, TLS
+  recursion guard, glibc `__libc_*` fallback, and shim-owned pointer hash table allocated
+  via `__libc_malloc` so foreign/page-boundary frees delegate safely. Never installed,
+  never auto-loaded, excluded from normal runtime/CLI/launcher. `tests/shim_selftest.c` +
+  `tests/test_shim.sh` cover basic/calloc/realloc/aligned/posix_memalign semantics, foreign
+  pointers, early initialization, threads/cross-thread frees, verification, teardown.
+  Documented as experimental/disabled: mixed hidden/interposed glibc allocation paths are
+  unsupported, so it is not a general-purpose replacement.
+- Fixed aligned `usable_size_of_header` in `alloc.c` to report actual capacity of aligned
+  allocations (including zero-size aligned blocks) after shim tests exposed ownership edge.
+- Tests added: `test_memory_eval.cpp` (validation/env/parent-allocator-preserved/no-leak/
+  failure/timeout/bounded-output/probe), `test_memory_eval.sh` (config opt-in, CLI override,
+  default disabled, unknown allocator, invalid threads, status/config JSON, env leakage),
+  config tests in `test_core.cpp`, install assertion shim not installed + installed CLI
+  status. CTest now 36 tests in normal builds, 37 with shim enabled.
+- Verification on final tree:
+  - GCC 16.2.1 Release `-Werror`: 36/36 (`ctest --test-dir build --output-on-failure -j4`).
+  - GCC strict `-Werror` (`build-strict`): 36/36.
+  - Clang 23.1.7 Release `-Werror` (`build-clang`): 36/36.
+  - ASan/UBSan (`build-asan`, `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0`, one
+    display-contention flake in parallel `real_gl_preload` passed on rerun): 36/36.
+  - Scoped LSan (`detect_leaks=1`, excluding 3 third-party `libVkLayer_pacer.so` tests):
+    33/33.
+  - Opt-in shim build (`build-shim`): 37/37; `shim_selftest` repeated 5x:
+    `shim selftest PASS (blocks_checked=185 errors=0)`.
+  - `git diff --check` clean.
+- Benchmark matrix (isolated child per allocator, schema v3, 2 independent CLI invocations x
+  3 runs, 300k ops, 8192 frag blocks, threads 1,2,4): glibc/velocity/jemalloc/tcmalloc/
+  tcmalloc-minimal all ok and verify_ok; mimalloc unavailable (not installed). Velocity
+  reclaimed 309/309 slabs (20,250,624 bytes, ratio 1.0) and RSS after free 2,884 kB vs
+  glibc 18,972 kB; production allocators faster in raw latency and 4-thread scaling
+  (velocity scaling 1.23x vs ~2.3–3.0x). Full tables in `BENCHMARK_RESULTS.md`.
+- Remaining limitations: experimental shim not suitable as general malloc replacement;
+  velocity multithread scaling and latency trail production allocators; benchmark is
+  synthetic single-host microbenchmark with no game claim; no partial-slab decommit.
