@@ -39,21 +39,33 @@
 - `libvelocityalloc.so` is standalone and opt-in: it does not interpose `malloc`/`free`, is
   not linked into `libvelocity.so` or the CLI, and no application or test process uses it as
   its global allocator.
-- Slabs are mapped per size class and never unmapped during process lifetime; freed blocks
-  return to per-thread/global free lists only. Large mappings are unmapped on free, but
-  shrinking a large realloc in place does not release tail pages.
-- `velocity_alloc_usable_size()` returns requested bytes for over-aligned allocations and
-  class capacity for normal small/large allocations. `realloc` preserves alignment when grown.
-- Over-aligned allocations consume an internal raw allocation (rounded up), so their RSS is
-  higher than requested; single global per-class overflow locks are used on cache miss/overflow.
+- Slabs are reclaimed via `munmap` only when completely idle: no live allocations, no
+  TLS-cached references, and the global free list holds every block. Reclamation requires a
+  thread-cache flush (`velocity_alloc_flush_thread_cache`) or thread exit for caches holding
+  references; partially used slabs stay mapped and no partial-slab `madvise` decommit is
+  implemented. Large mappings are unmapped on free, but shrinking a large realloc in place
+  does not release tail pages.
+- Snapshot/verification APIs inspect allocator-owned metadata while holding class/registry/cache
+  locks. Current gauges can be momentarily approximate under concurrent mutation; snapshot and
+  verification do not safely validate arbitrary/unmapped pointers, and verification does not
+  detect memory corruption outside allocator metadata. Very large slab counts make snapshot/
+  verify O(total blocks) and they should be treated as diagnostic tools, not hot-path calls.
+- Per-thread caches use a spin lock and per-slab/free-list state uses one mutex per size class;
+  this adds cost relative to a lock-free TLS fast path, and raw latency remains slower than
+  optimized production allocators (tcmalloc/jemalloc) on the host. Hot-path tuning removed
+  redundant global atomics but no claim of allocator superiority is made.
+- `velocity_alloc_usable_size()` returns requested bytes for over-aligned allocations (and
+  reports raw backing in snapshot usable bytes); `realloc` preserves alignment when grown.
 - Double-free/invalid-free detection relies on header magic; it is not a substitute for
   sanitizers and cannot validate arbitrary/unmapped pointers.
-- `velocity-allocator-bench` is a non-isolated host microbenchmark; timing includes
-  `clock_gettime` overhead (~28–29 ns P50 here). Results are not application performance
-  claims or allocator superiority evidence.
-- No config/CLI switch exists yet to select Velocity Memory for an application; next work is
-  slab reclaim/verification APIs and further optimization modules before considering any
-  isolated opt-in preload shim.
+- `velocity-allocator-bench` is a non-isolated host microbenchmark; per-call timing includes
+  `clock_gettime` overhead (~28–30 ns P50 here), throughput uses one timer pair, and VmHWM
+  fields are process-lifetime high-water marks affected by warm-up/repeated runs. Comma-
+  separated `--allocator` runs share one process heap. Explicit `LD_PRELOAD` is needed for
+  jemalloc when initial-exec TLS blocks dlopen (benchmark process only). Results are not
+  application performance claims or allocator superiority evidence.
+- No config/CLI switch exists yet to select Velocity Memory for an application, and no
+  isolated opt-in preload shim is implemented; those remain planned after standalone evidence.
 
 ## Platform behavior
 - PSI (`/proc/pressure/*`) unavailable on the host; reported unavailable.

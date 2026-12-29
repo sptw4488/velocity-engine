@@ -112,7 +112,7 @@ set_target_properties(velocity_alloc PROPERTIES
 )
 
 add_executable(velocity-allocator-bench src/alloc/allocator_bench.c)
-target_link_libraries(velocity-allocator-bench PRIVATE velocity_alloc)
+target_link_libraries(velocity-allocator-bench PRIVATE velocity_alloc ${CMAKE_DL_LIBS})
 target_compile_definitions(velocity-allocator-bench PRIVATE _GNU_SOURCE)
 
 install(TARGETS velocity velocity-monitor velocity-alloc-bench

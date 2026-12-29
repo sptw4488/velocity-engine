@@ -172,3 +172,66 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   install rules, `alloc_unit`/`alloc_bench_smoke`/`alloc_bench_glibc_smoke` tests; docs updated.
 - Verified: 32/32 tests pass in Release, strict `-Werror`, GCC and Clang; ASan/UBSan 32/32;
   scoped LSan 29/29; benchmark evidence recorded in `BENCHMARK_RESULTS.md`.
+
+## Session 11 — Phase 15: Velocity Memory hardening
+- Hardened `libvelocityalloc.so` (`include/velocity/alloc.h` ABI v2, `src/alloc/alloc.c`):
+  - Embedded slab descriptors with per-class slab lists and per-slab global free lists;
+    each slab tracks `outstanding` blocks (live + TLS-cached) under the per-class mutex.
+    TLS cache hits/fills transition live<->cached without changing `outstanding`.
+  - O(1) slab reclamation: when a slab has no live/cached references and its global free
+    list contains every block, it is removed from class lists and `munmap`ed. Active or
+    TLS-cached blocks prevent reclamation. No partial-slab `madvise` decommit.
+  - Per-thread cache spin locks + registry; cache flush on overflow, explicit
+    `velocity_alloc_flush_thread_cache()`, and pthread TLS destructor (flush before
+    deregistration so snapshot/verify accounting stays consistent). Lock order is class
+    locks ascending -> registry -> cache locks; normal paths never hold both class and
+    cache locks except flush, so paths are deadlock-free.
+  - Atomic counters/gauges for mapped bytes, slab current/mapped/reclaimed totals, large
+    mappings, reclaimed bytes, operation counts/failures; legacy `velocity_alloc_get_stats`
+    layout preserved and `velocity_alloc_reset_stats` preserves current gauges.
+  - Versioned snapshot (`VELOCITY_ALLOC_SNAPSHOT_ABI_VERSION 1`) exposing live/cached/retained
+    bytes, fragmentation indicators, slab/large/mapped/reclaimed accounting; snapshot walks
+    under locks and performs no allocator calls. Versioned verification
+    (`VELOCITY_ALLOC_VERIFY_ABI_VERSION 1`, `velocity_alloc_verify`) checks slab geometry,
+    class/stride, free-list cycles/bounds/ownership, cache ownership/caps, active/free/cached
+    accounting, and stat consistency, returning status enum + first error message. Guarded
+    corrupted stride before division.
+  - Hot-path tuning based on benchmark evidence: replaced per-operation packed slab atomics
+    with per-class-locked `outstanding` accounting and derived live-allocation/usable gauges
+    during the locked snapshot scan, removing redundant global atomics from malloc/free.
+- Reworked `velocity-allocator-bench` to schema v2: deterministic shared workload, default
+  warm-up (`max(1000, operations/10)`), repeated runs (default 3), median summary plus
+  per-run arrays, single-timer-pair throughput, timer overhead/resolution, per-call
+  malloc/free/realloc P50/P95/P99/min/max/mean, fragmentation/usable overhead, per-run RSS
+  and process-lifetime VmHWM, velocity slab-reclamation/retention metrics, optional
+  tcmalloc/tcmalloc-minimal/mimalloc dlopen and explicit preload path for jemalloc
+  (initial-exec TLS prevents dlopen), JSON/human output. Linked `${CMAKE_DL_LIBS}`.
+- Extended `tests/test_alloc.c`: snapshot/verify validation and struct/ABI checks, slab
+  reclamation + active-block preservation, cache overflow ownership + flush accounting,
+  cross-thread allocate/free and TLS flush, concurrent snapshot/verify during allocation
+  stress, thread-churn verification, fragmentation/alignment/realloc edges, long
+  multithreaded stress, stats gauge preservation. Added CTest `RESOURCE_LOCK install_manifest`
+  to fix a parallel install/uninstall temp-manifest race exposed by `ctest -j4`.
+- Verification on final tree:
+  - GCC 16.2.1 Release `-Werror`: 32/32 tests passed (`ctest --test-dir build -j4`).
+  - GCC strict `-Werror` build: 32/32 passed (`build-strict`).
+  - Clang 23.1.7 Release `-Werror`: 32/32 passed (`build-clang`).
+  - ASan/UBSan (GCC, `detect_leaks=0`): 32/32 passed (`build-asan`).
+  - Scoped LSan (`detect_leaks=1`, excluding 3 third-party `libVkLayer_pacer.so` tests): 29/29 passed.
+  - Clang TSan on `src/alloc/alloc.c` + `tests/test_alloc.c`: alloc tests passed (no races).
+  - Benchmark matrix: 3 processes x 3 runs each for velocity/glibc/tcmalloc/tcmalloc-minimal
+    + explicit-preload jemalloc; all JSON parsed (`schema_version=2`), velocity `verify_ok=true`.
+  - `git diff --check` clean. Docs updated (README, HANDOFF, PROGRESS, ROADMAP, KNOWN_ISSUES,
+    BENCHMARK_RESULTS, CHANGELOG, TECHNICAL_DECISIONS, PROJECT_SPEC, docs/ARCHITECTURE.md,
+    docs/TESTING.md).
+- Benchmark outcome (300,000 latency ops, 8,192 frag blocks, non-isolated i5-1145G7):
+  velocity 100% reclamation of 309 idle slabs (20,250,624 bytes) with 2,884 kB RSS after
+  free/flush vs 18,972 kB glibc (per-run RSS; VmHWM includes warm-up phases). Velocity final
+  malloc/free/realloc P50 111/80/62 ns, P95 129/85/400 ns, P99 160/101/701 ns; throughput
+  16.8M logical ops/s vs glibc 11.3M. tcmalloc-minimal/jemalloc remain faster in raw
+  single-thread latency. Detailed before/after tables in `BENCHMARK_RESULTS.md`; these are
+  microbenchmark observations, not game/application gains.
+- Remaining limitations: slabs only reclaimed when fully idle and TLS caches flushed (no
+  partial-slab decommit); no config/CLI evaluation switch or isolated preload shim yet;
+  verification validates allocator metadata only; benchmark timings include timer overhead
+  and are single-host non-isolated.

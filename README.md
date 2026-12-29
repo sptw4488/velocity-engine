@@ -3,9 +3,9 @@
 Modular, low-overhead Linux gaming diagnostics and optimization framework.
 **Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
 
-Status: **0.2.0-rc2** (Phases 0–14 work in progress toward 0.3). 32/32 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 29/29.
+Status: **0.2.0-rc2** (Phases 0–15 work in progress toward 0.3). 32/32 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 29/29.
 Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
-A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking; it does **not** replace the system allocator.
+A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking, now with safe idle-slab reclamation, a versioned snapshot/verification ABI and repeated-run benchmarks; it does **not** replace the system allocator.
 
 ## Build
 
@@ -22,8 +22,8 @@ Targets:
 - `velocity` — CLI
 - `velocity-monitor` — real-time monitor (`--json` for JSON lines)
 - `velocity-alloc-bench` — isolated allocator benchmark helper (child-process LD_PRELOAD comparison)
-- `velocity-allocator-bench` — standalone latency/fragmentation/RSS benchmark for `libvelocityalloc`
-- `libvelocityalloc.so` — standalone Velocity Memory allocator prototype (C11 C ABI; opt-in, no interposition)
+- `velocity-allocator-bench` — standalone warm-up/repeated-run latency, throughput, fragmentation, RSS and slab-reclamation benchmark (schema v2; velocity/glibc plus optional jemalloc/tcmalloc)
+- `libvelocityalloc.so` — standalone Velocity Memory allocator prototype (C11 ABI v2; opt-in, no interposition)
 - `libvelocity.so` — runtime C ABI + opt-in GLX/EGL swap instrumentation
 - `libVkLayer_velocity.so` — observational Vulkan layer
 - `velocity-alloc-bench`, `velocity-allocator-bench`, and `libvelocity_core.a`
@@ -77,10 +77,19 @@ velocity-launch -- <command>
 
 ```sh
 python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
-# Velocity Memory prototype (standalone; compares against glibc in separate processes):
-./build/velocity-allocator-bench --allocator velocity --operations 200000 --json
-./build/velocity-allocator-bench --allocator glibc --operations 200000 --json
+# Velocity Memory prototype (standalone; compare in separate processes):
+./build/velocity-allocator-bench --allocator velocity --operations 300000 --frag-blocks 8192 --json
+./build/velocity-allocator-bench --allocator glibc --operations 300000 --frag-blocks 8192 --json
+# Optional installed allocators (isolated processes; jemalloc uses explicit preload
+# in the benchmark process only when dlopen fails due to initial-exec TLS):
+./build/velocity-allocator-bench --allocator tcmalloc-minimal --json
+LD_PRELOAD=libjemalloc.so.2 VELOCITY_BENCH_PRELOAD_ALLOCATOR=jemalloc \
+  ./build/velocity-allocator-bench --allocator jemalloc --json
 ```
+The benchmark defaults to 3 repeated runs with warm-up; CLI options (`--runs`, `--warmup`,
+`--allocator`, `--operations`, `--frag-blocks`) are documented at the top of
+`src/alloc/allocator_bench.c`. Results are non-isolated host microbenchmarks, not
+application/frame-time claims.
 
 ## Implemented diagnostics
 
@@ -98,9 +107,13 @@ python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
 - **Optimizations (opt-in, reversible)**: low-overhead CPU collection and static query
   caching. Default diagnostics profile leaves them off and makes no system changes.
 - **Velocity Memory (prototype)**: standalone C11 allocator library with size classes,
-  per-thread caches, mmap-backed slabs/large allocations, alignment/overflow checks,
-  double-free detection, and atomic stats. Available as `libvelocityalloc.so`; not linked
-  into the runtime, not used as the global allocator, and not yet a drop-in `malloc` replacement.
+  locked per-thread caches, mmap-backed slabs/large allocations, alignment/overflow checks,
+  realloc with alignment preservation, double-free detection, atomic counters/gauges,
+  O(1) `munmap` reclamation of completely idle slabs, thread-cache flushing, and versioned
+  thread-safe snapshot/verification APIs (`velocity_alloc_snapshot_get`,
+  `velocity_alloc_verify`, `velocity_alloc_flush_thread_cache`). Available as
+  `libvelocityalloc.so`; not linked into the runtime, not used as the global allocator,
+  and not yet a drop-in `malloc` replacement.
 
 ## Supported vs untested hardware
 
@@ -129,8 +142,12 @@ python3 scripts/benchmark.py --repeats 3 --iterations 100 --allocators
   `egl_smoke`), not real game titles.
 - On the tested Intel host no i915 `gt/*`/`hwmon` telemetry exists; GPU metrics report unavailable.
 - Velocity Memory is a prototype evaluated through direct API calls; it does not interpose
-  `malloc`/`free`, does not reclaim mapped slabs until process exit, and its benchmark is a
-  local microbenchmark on a non-isolated host, not evidence of application performance gains.
+  `malloc`/`free` and is not wired into applications. Slabs are reclaimed only when fully
+  idle (no live blocks and no TLS-cached references; call `velocity_alloc_flush_thread_cache`
+  or exit the owning thread); partially used slabs stay mapped and no partial-slab
+  `madvise` decommit is implemented. Snapshot/verification inspect allocator metadata only
+  and cannot safely validate arbitrary/unmapped pointers. Its benchmark is a local
+  microbenchmark on a non-isolated host, not evidence of application or game performance gains.
 - No kernel modules, no clock/governor/affinity/scheduler changes, no automatic allocator
   replacement, no network telemetry.
 

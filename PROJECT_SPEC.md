@@ -29,7 +29,7 @@ C11/C17 low-level interfaces; C++20 core; CMake + Ninja; Linux/POSIX; ELF/dynami
 ## Architecture
 - `libvelocity.so` — Runtime: init/config, CPU/memory diagnostics, telemetry, optional native instrumentation, per-process, minimal overhead.
 - `libVkLayer_velocity.so` — Vulkan layer: loader negotiation, dispatch, instance/device lifecycle, queue submit/present instrumentation, acquire/fence/semaphore/pipeline diagnostics, safe chaining and lifetimes. Start observational.
-- `libvelocityalloc.so` — standalone Velocity Memory allocator prototype (C11 C ABI): size classes, thread-local caches, mmap slabs/large spans, stats, tests/benchmarks. Opt-in and not linked into the runtime or interposing system malloc during prototype stage.
+- `libvelocityalloc.so` — standalone Velocity Memory allocator prototype (C11 ABI v2): size classes, locked thread-local caches, mmap slabs/large spans, idle-slab munmap reclamation, versioned snapshot/verification APIs, stats, tests/benchmarks. Opt-in and not linked into the runtime or interposing system malloc during prototype stage.
 - OpenGL integration — optional GLX/EGL instrumentation, context/swap-call diagnostics, safe symbol resolution and recursion protection.
 - `velocity` CLI — `doctor`, `inspect`, `status`, `monitor`, `report`, `benchmark`, `profile list`, `profile show`, `config show`, `config validate`.
 - `velocity-monitor` — optional low-resource real-time monitoring.

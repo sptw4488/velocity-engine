@@ -129,12 +129,12 @@ endforeach()
 set_tests_properties(preload_gl_safety PROPERTIES LABELS "mock;preload")
 set_tests_properties(real_gl_preload_env_isolation PROPERTIES LABELS "mock;script;preload")
 set_tests_properties(runtime_abi PROPERTIES LABELS "compile;abi")
-set_tests_properties(install_uninstall PROPERTIES LABELS "integration;packaging")
+set_tests_properties(install_uninstall PROPERTIES LABELS "integration;packaging" RESOURCE_LOCK install_manifest)
 set_tests_properties(launch_wrapper PROPERTIES LABELS "unit;script")
 set_tests_properties(benchmark_harness PROPERTIES LABELS "perf;integration")
 add_test(NAME install_lifecycle
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_install_lifecycle.sh ${CMAKE_BINARY_DIR})
-set_tests_properties(install_lifecycle PROPERTIES LABELS "integration;packaging")
+set_tests_properties(install_lifecycle PROPERTIES LABELS "integration;packaging" RESOURCE_LOCK install_manifest)
 
 add_test(NAME long_run_stability
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_stability.sh $<TARGET_FILE:velocity>)

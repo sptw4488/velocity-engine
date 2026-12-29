@@ -2,31 +2,57 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
-## [Unreleased] - CI reliability and Velocity Memory prototype
+## [Unreleased] - CI reliability and Velocity Memory prototype + Phase 15 hardening
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
-  `include/velocity/alloc.h`): size classes (16–32768 B), per-thread free caches with
-  destructor flush, mmap-backed slabs and large spans, over-aligned allocations,
-  calloc/realloc with overflow checks, double-free detection, atomic stats.
-  Not linked into `libvelocity.so` and not interposing `malloc`/`free`.
-- `velocity-allocator-bench` standalone latency (P50/P95/P99), usable-overhead
-  fragmentation and peak-RSS benchmark for velocity vs glibc (separate processes, JSON).
-- `tests/test_alloc.c` unit/multithread/cross-thread/TLS-churn tests and
-  `tests/test_real_gl_env.sh` mock `xvfb-run` environment-isolation regression test.
-- CMake shared target/install rules for `velocity_alloc`, benchmark target, and four new
+  `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), locked per-thread free
+  caches with explicit flush API and destructor flush, mmap-backed slabs and large spans,
+  over-aligned allocations, calloc/realloc with overflow checks, double-free detection,
+  atomic counters/gauges. Not linked into `libvelocity.so` and not interposing `malloc`/`free`.
+- Phase 15 allocator hardening: per-slab `outstanding` accounting + O(1) `munmap`
+  reclamation of completely idle slabs (active or TLS-cached blocks prevent reclaim);
+  thread-safe versioned snapshot (`velocity_alloc_snapshot_get`, snapshot ABI v1) exposing
+  live/cached/retained bytes, slab/mapped/reclaimed accounting and fragmentation; thread-safe
+  metadata verification (`velocity_alloc_verify`, verify ABI v1, status enum + report);
+  thread-cache flush (`velocity_alloc_flush_thread_cache`); legacy stats layout preserved.
+- `velocity-allocator-bench` schema v2: warm-up and repeated runs, deterministic shared
+  workload, per-call malloc/free/realloc P50/P95/P99, single-timer-pair throughput, timer
+  overhead, usable-overhead fragmentation, RSS/VmHWM, slab reclamation/retention metrics,
+  optional jemalloc/tcmalloc/tcmalloc-minimal/mimalloc selection (jemalloc explicit preload
+  path), JSON/human output.
+- Extended `tests/test_alloc.c` with snapshot/verify validation, slab reclamation and
+  active-block preservation, cache overflow ownership/flush, cross-thread alloc/free + TLS
+  flush, concurrent snapshot/verify stress, short-lived thread churn verification,
+  fragmentation/alignment/realloc edges, long multithreaded stress and gauge preservation.
+- `tests/test_real_gl_env.sh` mock `xvfb-run` environment-isolation regression test and
+  CMake shared target/install rules for `velocity_alloc`, benchmark target, and four new
   CTest entries (`alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
   `real_gl_preload_env_isolation`).
+
+### Changed
+- Velocity Memory freed small blocks are cached per thread (cap 16/class) with a spin lock
+  visible to snapshot/verify/flush, then move to per-slab global lists under per-class locks;
+  slab state uses per-class-locked `outstanding` accounting rather than per-operation packed
+  atomics, and snapshot derives live-allocation/usable gauges during its locked walk.
+- `velocity-allocator-bench` defaults to 3 runs + warm-up; existing CLI flags and schema v1
+  convenience fields are preserved alongside `schema_version=2`.
 
 ### Fixed
 - `tests/test_real_gl.sh`: `LD_PRELOAD`/`VELOCITY_GL_*` now apply only to the smoke
   executables via `env`, preventing dash from exporting the preload into `xvfb-run` and
   its cleanup tools (root cause of CI run `52389917309` LSan `real_gl_preload` exit 5).
+- Verification guards corrupted zero stride before dividing slab geometry, and parallel
+  install/uninstall CTest entries use a shared `RESOURCE_LOCK` to avoid manifest races.
+- Idle slabs are now unmapped/reclaimed (Phase 14 retained every slab until process exit).
 - Corrected stale docs: repository is public (without a LICENSE file), real GLX/EGL tests
   exist, and historical rc1 checklist status is marked as historical.
 
 ### Verification
 - Release, strict `-Werror`, GCC, Clang, ASan/UBSan: 32/32 tests pass; scoped LSan 29/29.
   3 Vulkan/Proton tests remain excluded from LSan due to third-party `libVkLayer_pacer.so`.
+- Clang TSan on allocator sources/tests passed; Phase 15 benchmark matrix validated all
+  JSON runs (`schema_version=2`, velocity `verify_ok=true`) and recorded in
+  `BENCHMARK_RESULTS.md`.
 
 ## [0.2.0-rc2] - CI portability fixes
 ### Fixed

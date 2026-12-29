@@ -64,3 +64,28 @@ tests, not linked into `libvelocity.so` and not interposing libc malloc. It uses
 thread-local caches, mmap-backed slabs/large spans, explicit overflow/alignment checks and
 atomic stats. Interposition/global replacement remains prohibited until the standalone
 module is robust and opt-in per-process evaluation is explicitly configured and measured.
+
+## TD-016 Slab reclamation, snapshot and verification
+Velocity Memory keeps each slab descriptor embedded at the mapping base and protects
+per-class slab/free lists with per-class mutexes. A per-slab `outstanding` count (live plus
+TLS-cached blocks) is updated only on global alloc/free/flush transitions under the class
+lock, so TLS cache hits/fills do not change it. A slab is reclaimed only when `outstanding`
+is zero and its global free list contains every block; reclamation removes it from class
+lists and `munmap`s it without scanning. Snapshot/verify acquire all class locks in ascending
+order, then the thread registry lock, then all cache spin locks; normal allocation/free paths
+hold at most one class lock or one cache lock, and flush acquires class then cache, preserving
+deadlock freedom. Verification checks metadata/free-list/cache/accounting invariants but only
+for allocator-owned memory; it does not promise safe validation of arbitrary/unmapped pointers.
+No partial-slab `madvise` decommit is implemented; reclamation is whole-slab and requires
+fully idle state.
+
+## TD-017 Allocator benchmark methodology (schema v2)
+The benchmark uses deterministic seeded workloads shared across allocators, an explicit
+warm-up phase, repeated independent measured runs (default 3), and median summaries with
+per-run arrays. Per-call latencies include `clock_gettime(CLOCK_MONOTONIC)` overhead, which is
+measured separately; throughput uses one timer pair around the workload to avoid per-call
+timer cost. Fragmentation/RSS metrics are sampled per run, while `VmHWM` fields are documented
+as process-lifetime high-water marks. Optional allocators are loaded into the benchmark
+process only (dlopen for tcmalloc/mimalloc; explicit `LD_PRELOAD` benchmark hint for jemalloc
+when initial-exec TLS blocks dlopen). This remains a non-isolated host microbenchmark and is
+never presented as guaranteed application/frame-time gains.

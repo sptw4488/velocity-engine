@@ -8,12 +8,12 @@ never presented as validated. Run subsets with CTest label filters.
 | Unit / fixture | `unit`, `fixture` | Parser, config, statistics and synthetic fixture tests (no hardware dependency). |
 | CLI integration | `cli`, `integration` | Exercises built CLI commands and JSON output on the host. |
 | Simulated instrumentation | `mock`, `preload` | Fake GLX provider injected via `LD_PRELOAD` to verify interposition safety; mock `xvfb-run` test verifies preload env does not leak into the display wrapper. |
-| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, alignment, overflow, realloc, stats, 8-thread/cross-thread/TLS-destructor stress. |
+| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, alignment, overflow, realloc, stats, slab reclamation/active-block preservation, cache overflow ownership, cross-thread/TLS flush, concurrent snapshot/verify, thread-churn verification, fragmentation edges and long multithreaded stress. |
 | Real graphics | `real`, `graphics` | Real system GLX/EGL drivers and real Vulkan loader/Intel ANV. Skips (77) if unavailable. |
 | Vulkan layer | `real`, `graphics`, `vulkan` | Headless Vulkan device and headless swapchain frame loop under the layer. |
 | Compatibility | `real`, `compat` | Proton/Wine environment variable preservation with a real Vulkan process. |
 | Packaging | `integration`, `packaging` | User-local install, reinstall, uninstall and data preservation. |
-| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone velocity-vs-glibc allocator latency/fragmentation/RSS smoke (non-isolated host; variance recorded). |
+| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone velocity-vs-glibc schema v2 benchmark smoke (warm-up/repeated runs, latency/throughput/fragmentation/RSS/reclamation; non-isolated host; variance recorded). |
 
 ## Commands
 
@@ -25,6 +25,19 @@ ctest --test-dir build -L packaging
 ctest --test-dir build -L perf
 ctest --test-dir build -L allocator
 ```
+
+## Phase 15 allocator validation notes
+- `alloc_unit` (`tests/test_alloc.c`) covers snapshot/verify ABI size/version checks, empty
+  slab reclamation while preserving an active block, cache overflow (>16/class) ownership and
+  flush accounting, cross-thread allocate/free with TLS flushing, concurrent snapshot/verify
+  during allocation stress and short-lived thread churn, fragmentation/alignment/realloc
+  edge cases, long multithreaded stress and stats gauge preservation.
+- Local verification on the final tree: GCC Release/`-Werror`, GCC strict, Clang Release/
+  `-Werror`, and ASan/UBSan each passed 32/32 tests; scoped LSan passed 29/29; Clang TSan on
+  `src/alloc/alloc.c` + `tests/test_alloc.c` passed. Parallel CTest runs are protected from
+  install/uninstall manifest races with `RESOURCE_LOCK install_manifest`.
+- Benchmark smoke tests assert JSON output parses; full repeated-run comparisons are run
+  manually in separate processes per allocator (`BENCHMARK_RESULTS.md`).
 
 ## Hardware pending validation (not tested on the project host)
 - AMD GPU telemetry (amdgpu sysfs/hwmon) — fixture-tested only.

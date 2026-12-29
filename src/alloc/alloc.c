@@ -1,18 +1,23 @@
 /*
- * Velocity Memory standalone allocator prototype.
+ * Velocity Memory standalone allocator (C11, opt-in, no malloc interposition).
  *
  * Design:
- *  - 16-byte aligned small allocations carved from mmap-backed 64 KiB+ slabs
- *    into power-of-two-ish size classes (16..32768 bytes).
- *  - Per-thread free caches (lock-free fast path) with mutex-protected global
- *    overflow lists per size class.
- *  - Large allocations (> 32768 bytes) and over-aligned allocations are backed
- *    directly by anonymous mmap regions.
- *  - Allocations carry a 32-byte header with magic/class/requested metadata for
- *    realloc, usable_size, double-free detection, and stats accounting.
- *
- * This module is intentionally standalone: it does not interpose malloc/free
- * and is not linked into libvelocity.so yet.
+ *  - 16-byte aligned small allocations carved from mmap-backed slabs into
+ *    16..32768 byte size classes. Each slab embeds its own descriptor at the
+ *    mapping base and owns a per-slab free list of globally cached blocks.
+ *  - Per-thread free caches (capacity 16/class, protected by a tiny per-cache
+ *    spin lock for concurrent snapshot/verify/flush) and per-class mutexes for
+ *    slab lists and global per-slab free lists.
+ *  - Each slab tracks its outstanding (live + TLS-cached) block count under
+ *    the class mutex; TLS cache hit/fill transitions do not change it. A slab
+ *    is reclaimed only when outstanding and global free-list accounting show
+ *    every block is free, so no live block or TLS cache reference exists;
+ *    reclamation removes the slab from the class lists and munmaps it (O(1),
+ *    no free-list scan).
+ *  - Large allocations (>32768) and over-aligned raw spans use direct mmap
+ *    regions.
+ *  - A 32-byte block header stores magic/class/requested metadata for realloc,
+ *    usable size, double-free detection and verification.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -22,8 +27,11 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -31,12 +39,15 @@
 
 #define VEL_MAGIC_ACTIVE 0x56454C41u /* "VELA" */
 #define VEL_MAGIC_FREED 0x46524545u  /* "FREE" */
+#define VEL_SLAB_MAGIC 0x534Cu       /* "SL" (uint16_t field) */
 #define VEL_HDR_SIZE 32u
 #define VEL_MIN_ALIGN 16u
 #define VEL_MAX_SMALL 32768u
 #define VEL_TLS_CACHE_CAP 16u
 #define VEL_CLASS_LARGE 0xFFFFu
 #define VEL_FLAG_ALIGNED 0x0001u
+#define VEL_MAX_SLAB_BLOCKS 4096u
+#define VEL_VERIFY_BITMAP_WORDS (VEL_MAX_SLAB_BLOCKS / 64u)
 
 static const size_t k_class_sizes[] = {
     16,    32,    48,    64,    80,    96,    112,   128,
@@ -53,15 +64,41 @@ typedef struct vel_hdr {
     uint16_t flags;
     uint64_t requested;
     uint64_t span_or_align; /* large: mapping span; aligned: alignment */
-    void* raw;              /* aligned allocations: underlying raw user ptr */
+    void* raw;              /* small: owning slab; aligned: underlying raw ptr */
 } vel_hdr;
 
 _Static_assert(sizeof(vel_hdr) == VEL_HDR_SIZE, "vel_hdr must be 32 bytes");
 _Static_assert(VEL_MIN_ALIGN % _Alignof(vel_hdr) == 0, "header alignment");
 
+typedef struct vel_slab {
+    struct vel_slab* all_next;
+    struct vel_slab* all_prev;
+    struct vel_slab* avail_next;
+    struct vel_slab* avail_prev;
+    void* base;
+    size_t bytes;
+    size_t blocks_offset;
+    size_t stride;
+    size_t block_count;
+    size_t payload_size;
+    uint16_t class_idx;
+    uint16_t magic;
+    uint32_t reserved;
+    void* free_list;   /* global free blocks, protected by class lock */
+    size_t free_blocks;
+    /* Blocks owned by live allocations or TLS caches (not on free_list).
+     * Protected by the per-class mutex: TLS moves between live and cached do
+     * not change this count; global alloc/free/flush transitions do. */
+    size_t outstanding;
+    uint32_t verify_cached; /* scratch used only while verify holds all locks */
+    uint32_t reserved2;
+} vel_slab;
+
 typedef struct vel_tls_cache {
+    struct vel_tls_cache* next;
     void* entries[VEL_NUM_CLASSES][VEL_TLS_CACHE_CAP];
     uint16_t count[VEL_NUM_CLASSES];
+    _Atomic int lock;
     int registered;
 } vel_tls_cache;
 
@@ -69,9 +106,12 @@ static _Thread_local vel_tls_cache g_tls;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_locks[VEL_NUM_CLASSES];
-static void* g_free_lists[VEL_NUM_CLASSES];
+static vel_slab* g_all_slabs[VEL_NUM_CLASSES];
+static vel_slab* g_avail_slabs[VEL_NUM_CLASSES];
+static pthread_mutex_t g_registry_lock;
 static pthread_key_t g_tls_key;
 static int g_tls_key_ok = 0;
+static vel_tls_cache* g_tls_caches = NULL;
 
 typedef struct vel_stats_atomics {
     _Atomic uint64_t alloc_calls;
@@ -85,41 +125,40 @@ typedef struct vel_stats_atomics {
     _Atomic uint64_t bytes_live_peak;
     _Atomic uint64_t small_allocations;
     _Atomic uint64_t large_allocations;
-    _Atomic uint64_t slabs_mapped;
-    _Atomic uint64_t large_mappings;
+    _Atomic uint64_t slabs_mapped; /* cumulative */
+    _Atomic uint64_t large_mappings; /* cumulative */
     _Atomic uint64_t mapped_bytes_current;
     _Atomic uint64_t mapped_bytes_peak;
+    _Atomic uint64_t slabs_current;
+    _Atomic uint64_t slabs_reclaimed_total;
+    _Atomic uint64_t slab_bytes_current;
+    _Atomic uint64_t slab_bytes_mapped_total;
+    _Atomic uint64_t slab_bytes_reclaimed_total;
+    _Atomic uint64_t large_mappings_current;
+    _Atomic uint64_t large_bytes_current;
+    _Atomic uint64_t mapped_bytes_reclaimed_total;
 } vel_stats_atomics;
 
 static vel_stats_atomics g_stats;
 
 static void tls_destructor(void* arg);
 
-static void init_global(void) {
-    for (size_t i = 0; i < VEL_NUM_CLASSES; ++i) {
-        pthread_mutex_init(&g_locks[i], NULL);
-        g_free_lists[i] = NULL;
-    }
-    if (pthread_key_create(&g_tls_key, tls_destructor) == 0) {
-        g_tls_key_ok = 1;
-    }
+/* ---------- basic helpers ---------- */
+
+static size_t align_up(size_t value, size_t alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
-static void ensure_ready(void) {
-    pthread_once(&g_init_once, init_global);
-    if (!g_tls.registered) {
-        if (g_tls_key_ok) {
-            (void)pthread_setspecific(g_tls_key, &g_tls);
-        }
-        g_tls.registered = 1;
-    }
+static int is_power_of_two(size_t value) {
+    return value != 0u && (value & (value - 1u)) == 0u;
 }
 
 static void update_peak(_Atomic uint64_t* peak, uint64_t value) {
     uint64_t cur = atomic_load_explicit(peak, memory_order_relaxed);
     while (value > cur) {
         if (atomic_compare_exchange_weak_explicit(
-                peak, &cur, value, memory_order_relaxed, memory_order_relaxed)) {
+                peak, &cur, value, memory_order_relaxed,
+                memory_order_relaxed)) {
             break;
         }
     }
@@ -150,46 +189,248 @@ static void mapped_sub(uint64_t bytes) {
         &g_stats.mapped_bytes_current, bytes, memory_order_relaxed);
 }
 
-static void* tls_pop(size_t ci) {
-    vel_tls_cache* t = &g_tls;
-    if (t->count[ci] == 0) return NULL;
-    uint16_t idx = --t->count[ci];
-    return t->entries[ci][idx];
+/* ---------- initialization / TLS cache ---------- */
+
+static void init_global(void) {
+    for (size_t i = 0; i < VEL_NUM_CLASSES; ++i) {
+        pthread_mutex_init(&g_locks[i], NULL);
+        g_all_slabs[i] = NULL;
+        g_avail_slabs[i] = NULL;
+    }
+    pthread_mutex_init(&g_registry_lock, NULL);
+    if (pthread_key_create(&g_tls_key, tls_destructor) == 0) {
+        g_tls_key_ok = 1;
+    }
 }
 
-static int tls_push(size_t ci, void* block) {
+static void ensure_ready(void) {
+    pthread_once(&g_init_once, init_global);
+    if (!g_tls.registered && g_tls_key_ok) {
+        if (pthread_setspecific(g_tls_key, &g_tls) == 0) {
+            pthread_mutex_lock(&g_registry_lock);
+            g_tls.next = g_tls_caches;
+            g_tls_caches = &g_tls;
+            pthread_mutex_unlock(&g_registry_lock);
+            g_tls.registered = 1;
+        }
+    }
+}
+
+static void cache_lock(vel_tls_cache* t) {
+    unsigned spins = 0;
+    while (atomic_exchange_explicit(&t->lock, 1, memory_order_acquire) != 0) {
+        if (++spins > 64) {
+            sched_yield();
+            spins = 0;
+        }
+    }
+}
+
+static void cache_unlock(vel_tls_cache* t) {
+    atomic_store_explicit(&t->lock, 0, memory_order_release);
+}
+
+static void lock_all_classes(void) {
+    for (size_t i = 0; i < VEL_NUM_CLASSES; ++i) {
+        pthread_mutex_lock(&g_locks[i]);
+    }
+}
+
+static void unlock_all_classes(void) {
+    for (size_t i = VEL_NUM_CLASSES; i > 0; --i) {
+        pthread_mutex_unlock(&g_locks[i - 1u]);
+    }
+}
+
+/* Lock order: class locks (ascending) -> registry -> per-thread cache locks.
+ * Normal allocation/free paths only take one cache lock (TLS hit/fill) or one
+ * class lock (global slow path), never both, so this order is deadlock-free. */
+static void lock_registry_and_caches(void) {
+    pthread_mutex_lock(&g_registry_lock);
+    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
+        cache_lock(t);
+    }
+}
+
+static void unlock_registry_and_caches(void) {
+    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
+        cache_unlock(t);
+    }
+    pthread_mutex_unlock(&g_registry_lock);
+}
+
+/* ---------- slab list helpers (class lock held) ---------- */
+
+static void slab_add_all_locked(size_t ci, vel_slab* slab) {
+    slab->all_prev = NULL;
+    slab->all_next = g_all_slabs[ci];
+    if (g_all_slabs[ci]) g_all_slabs[ci]->all_prev = slab;
+    g_all_slabs[ci] = slab;
+}
+
+static void slab_remove_all_locked(size_t ci, vel_slab* slab) {
+    if (slab->all_prev) {
+        slab->all_prev->all_next = slab->all_next;
+    } else if (g_all_slabs[ci] == slab) {
+        g_all_slabs[ci] = slab->all_next;
+    }
+    if (slab->all_next) slab->all_next->all_prev = slab->all_prev;
+    slab->all_prev = NULL;
+    slab->all_next = NULL;
+}
+
+static void slab_add_avail_locked(size_t ci, vel_slab* slab) {
+    slab->avail_prev = NULL;
+    slab->avail_next = g_avail_slabs[ci];
+    if (g_avail_slabs[ci]) g_avail_slabs[ci]->avail_prev = slab;
+    g_avail_slabs[ci] = slab;
+}
+
+static void slab_remove_avail_locked(size_t ci, vel_slab* slab) {
+    if (slab->avail_prev) {
+        slab->avail_prev->avail_next = slab->avail_next;
+    } else if (g_avail_slabs[ci] == slab) {
+        g_avail_slabs[ci] = slab->avail_next;
+    }
+    if (slab->avail_next) slab->avail_next->avail_prev = slab->avail_prev;
+    slab->avail_prev = NULL;
+    slab->avail_next = NULL;
+}
+
+static void reclaim_slab_locked(size_t ci, vel_slab* slab) {
+    if (!slab || slab->magic != VEL_SLAB_MAGIC) return;
+    if (slab->outstanding != 0u) return;
+    if (slab->free_blocks != slab->block_count) return;
+    if (slab->free_list == NULL) return;
+
+    slab_remove_avail_locked(ci, slab);
+    slab_remove_all_locked(ci, slab);
+    void* base = slab->base;
+    size_t bytes = slab->bytes;
+    slab->magic = 0;
+    (void)munmap(base, bytes);
+
+    (void)atomic_fetch_sub_explicit(
+        &g_stats.slabs_current, 1u, memory_order_relaxed);
+    (void)atomic_fetch_sub_explicit(
+        &g_stats.slab_bytes_current, (uint64_t)bytes, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.slabs_reclaimed_total, 1u, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.slab_bytes_reclaimed_total, (uint64_t)bytes,
+        memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.mapped_bytes_reclaimed_total, (uint64_t)bytes,
+        memory_order_relaxed);
+    mapped_sub((uint64_t)bytes);
+}
+
+/* ---------- TLS cache operations ---------- */
+
+static void* tls_pop_block(size_t ci, size_t requested) {
     vel_tls_cache* t = &g_tls;
-    if (t->count[ci] >= VEL_TLS_CACHE_CAP) return 0;
-    t->entries[ci][t->count[ci]++] = block;
+    /* A thread whose TLS key registration failed must bypass its cache so
+     * snapshot/verify can always account for every cached block. */
+    if (!t->registered) return NULL;
+    cache_lock(t);
+    if (t->count[ci] == 0u) {
+        cache_unlock(t);
+        return NULL;
+    }
+    vel_hdr* hdr = (vel_hdr*)t->entries[ci][--t->count[ci]];
+    /* Publish complete header metadata while verification is excluded by the
+     * cache lock; slab outstanding count is unchanged (cached -> live). */
+    hdr->magic = VEL_MAGIC_ACTIVE;
+    hdr->class_idx = (uint16_t)ci;
+    hdr->flags = 0;
+    hdr->requested = requested;
+    hdr->span_or_align = 0;
+    cache_unlock(t);
+    return hdr;
+}
+
+/* Returns 1 if the block was cached; sets header state inside the cache lock. */
+static int tls_push_block(size_t ci, vel_hdr* hdr) {
+    vel_tls_cache* t = &g_tls;
+    if (!t->registered) return 0;
+    cache_lock(t);
+    if (t->count[ci] >= VEL_TLS_CACHE_CAP) {
+        cache_unlock(t);
+        return 0;
+    }
+    hdr->magic = VEL_MAGIC_FREED;
+    hdr->requested = 0;
+    hdr->span_or_align = 0;
+    t->entries[ci][t->count[ci]++] = hdr;
+    cache_unlock(t);
     return 1;
 }
 
-static void push_global(size_t ci, void* block) {
-    void* payload = (char*)block + VEL_HDR_SIZE;
-    pthread_mutex_lock(&g_locks[ci]);
-    *(void**)payload = g_free_lists[ci];
-    g_free_lists[ci] = block;
-    pthread_mutex_unlock(&g_locks[ci]);
+/* Push a freed block into its slab global free list (class lock held). */
+static void slab_push_global_locked(size_t ci, vel_hdr* hdr) {
+    vel_slab* slab = (vel_slab*)hdr->raw;
+    int was_empty = (slab->free_list == NULL);
+    *(void**)((char*)hdr + VEL_HDR_SIZE) = slab->free_list;
+    slab->free_list = hdr;
+    slab->free_blocks++;
+    if (was_empty) slab_add_avail_locked(ci, slab);
+    if (slab->outstanding > 0u) slab->outstanding--;
+    if (slab->outstanding == 0u) {
+        reclaim_slab_locked(ci, slab);
+    }
 }
 
-static void* pop_global_locked(size_t ci) {
-    void* block = g_free_lists[ci];
-    if (block) {
-        g_free_lists[ci] = *(void**)((char*)block + VEL_HDR_SIZE);
+/* Flush one class of the calling thread's cache (class lock -> cache lock). */
+static uint64_t flush_cache_class_locked(vel_tls_cache* t, size_t ci) {
+    uint64_t moved = 0;
+    pthread_mutex_lock(&g_locks[ci]);
+    cache_lock(t);
+    while (t->count[ci] > 0u) {
+        vel_hdr* hdr = (vel_hdr*)t->entries[ci][--t->count[ci]];
+        slab_push_global_locked(ci, hdr);
+        ++moved;
     }
-    return block;
+    cache_unlock(t);
+    pthread_mutex_unlock(&g_locks[ci]);
+    return moved;
 }
 
 static void tls_destructor(void* arg) {
     vel_tls_cache* t = (vel_tls_cache*)arg;
     if (!t) return;
+    /* Flush while still registered so concurrent verification can account for
+     * every cached block in the slab state until it moves to a global list. */
     for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
-        while (t->count[ci] > 0) {
-            void* block = t->entries[ci][--t->count[ci]];
-            push_global(ci, block);
+        if (t->count[ci] != 0u) {
+            (void)flush_cache_class_locked(t, ci);
         }
     }
+    pthread_mutex_lock(&g_registry_lock);
+    vel_tls_cache** pp = &g_tls_caches;
+    while (*pp) {
+        if (*pp == t) {
+            *pp = t->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    t->next = NULL;
+    pthread_mutex_unlock(&g_registry_lock);
+    t->registered = 0;
 }
+
+uint64_t velocity_alloc_flush_thread_cache(void) {
+    ensure_ready();
+    uint64_t moved = 0;
+    for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
+        if (g_tls.count[ci] != 0u) {
+            moved += flush_cache_class_locked(&g_tls, ci);
+        }
+    }
+    return moved;
+}
+
+/* ---------- slab creation / small allocation ---------- */
 
 static size_t class_for_size(size_t size) {
     for (size_t i = 0; i < VEL_NUM_CLASSES; ++i) {
@@ -198,79 +439,126 @@ static size_t class_for_size(size_t size) {
     return VEL_CLASS_LARGE;
 }
 
-static size_t align_up(size_t value, size_t alignment) {
-    return (value + alignment - 1u) & ~(alignment - 1u);
-}
-
-static int is_power_of_two(size_t value) {
-    return value != 0u && (value & (value - 1u)) == 0u;
-}
-
-static void* new_slab(size_t ci) {
+static vel_slab* create_slab(size_t ci) {
     size_t payload = k_class_sizes[ci];
     size_t stride = align_up(VEL_HDR_SIZE + payload, VEL_MIN_ALIGN);
+    size_t blocks_offset = align_up(sizeof(vel_slab), VEL_MIN_ALIGN);
     size_t slab_bytes = stride * 8u;
     if (slab_bytes < 65536u) slab_bytes = 65536u;
     slab_bytes = align_up(slab_bytes, (size_t)4096u);
+    if (slab_bytes <= blocks_offset + stride) {
+        slab_bytes = align_up(blocks_offset + stride, (size_t)4096u);
+    }
+    size_t count = (slab_bytes - blocks_offset) / stride;
+    if (count == 0u) return NULL;
+    if (count > VEL_MAX_SLAB_BLOCKS) return NULL;
 
     void* base = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return NULL;
 
-    mapped_add((uint64_t)slab_bytes);
-    (void)atomic_fetch_add_explicit(
-        &g_stats.slabs_mapped, 1u, memory_order_relaxed);
+    vel_slab* slab = (vel_slab*)base;
+    memset(slab, 0, sizeof(*slab));
+    slab->base = base;
+    slab->bytes = slab_bytes;
+    slab->blocks_offset = blocks_offset;
+    slab->stride = stride;
+    slab->block_count = count;
+    slab->payload_size = payload;
+    slab->class_idx = (uint16_t)ci;
+    slab->magic = VEL_SLAB_MAGIC;
+    slab->outstanding = 0u;
 
-    size_t count = slab_bytes / stride;
-    for (size_t i = 0; i < count; ++i) {
-        vel_hdr* hdr = (vel_hdr*)((char*)base + i * stride);
+    void* free_list = NULL;
+    for (size_t i = count; i > 0u; --i) {
+        vel_hdr* hdr =
+            (vel_hdr*)((char*)base + blocks_offset + (i - 1u) * stride);
         hdr->magic = VEL_MAGIC_FREED;
         hdr->class_idx = (uint16_t)ci;
         hdr->flags = 0;
         hdr->requested = 0;
         hdr->span_or_align = 0;
-        hdr->raw = NULL;
+        hdr->raw = slab;
+        *(void**)((char*)hdr + VEL_HDR_SIZE) = free_list;
+        free_list = hdr;
     }
-
-    pthread_mutex_lock(&g_locks[ci]);
-    for (size_t i = count; i > 0; --i) {
-        void* block = (char*)base + (i - 1u) * stride;
-        *(void**)((char*)block + VEL_HDR_SIZE) = g_free_lists[ci];
-        g_free_lists[ci] = block;
-    }
-    void* result = pop_global_locked(ci);
-    pthread_mutex_unlock(&g_locks[ci]);
-    return result;
+    slab->free_list = free_list;
+    slab->free_blocks = count;
+    return slab;
 }
 
-static void* alloc_small_block(size_t ci) {
-    void* block = tls_pop(ci);
+static void note_slab_mapped_locked(vel_slab* slab) {
+    (void)atomic_fetch_add_explicit(
+        &g_stats.slabs_mapped, 1u, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.slabs_current, 1u, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.slab_bytes_mapped_total, (uint64_t)slab->bytes,
+        memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.slab_bytes_current, (uint64_t)slab->bytes,
+        memory_order_relaxed);
+    mapped_add((uint64_t)slab->bytes);
+}
+
+static void* alloc_small_block(size_t ci, size_t requested) {
+    void* block = tls_pop_block(ci, requested);
     if (block) return block;
 
     pthread_mutex_lock(&g_locks[ci]);
-    block = pop_global_locked(ci);
-    pthread_mutex_unlock(&g_locks[ci]);
-    if (block) return block;
-
-    return new_slab(ci);
-}
-
-/* Returns a normal (<=16-byte aligned or 16-byte aligned) allocation. */
-static void* normal_alloc(size_t size, int* is_large) {
-    size_t ci = class_for_size(size);
-    if (ci < VEL_NUM_CLASSES) {
-        void* block = alloc_small_block(ci);
-        if (!block) {
-            errno = ENOMEM;
-            return NULL;
-        }
+    vel_slab* slab = g_avail_slabs[ci];
+    if (slab) {
+        block = slab->free_list;
+        slab->free_list = *(void**)((char*)block + VEL_HDR_SIZE);
+        slab->free_blocks--;
+        if (!slab->free_list) slab_remove_avail_locked(ci, slab);
         vel_hdr* hdr = (vel_hdr*)block;
         hdr->magic = VEL_MAGIC_ACTIVE;
         hdr->class_idx = (uint16_t)ci;
         hdr->flags = 0;
-        hdr->requested = size;
+        hdr->requested = requested;
         hdr->span_or_align = 0;
-        hdr->raw = NULL;
+        hdr->raw = slab;
+        slab->outstanding++;
+        pthread_mutex_unlock(&g_locks[ci]);
+        return block;
+    }
+    pthread_mutex_unlock(&g_locks[ci]);
+
+    slab = create_slab(ci);
+    if (!slab) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    pthread_mutex_lock(&g_locks[ci]);
+    slab_add_all_locked(ci, slab);
+    note_slab_mapped_locked(slab);
+    block = slab->free_list;
+    slab->free_list = *(void**)((char*)block + VEL_HDR_SIZE);
+    slab->free_blocks--;
+    vel_hdr* hdr = (vel_hdr*)block;
+    hdr->magic = VEL_MAGIC_ACTIVE;
+    hdr->class_idx = (uint16_t)ci;
+    hdr->flags = 0;
+    hdr->requested = requested;
+    hdr->span_or_align = 0;
+    hdr->raw = slab;
+    slab->outstanding++;
+    if (slab->free_list) slab_add_avail_locked(ci, slab);
+    pthread_mutex_unlock(&g_locks[ci]);
+    return block;
+}
+
+/* ---------- core allocation/free ---------- */
+
+static void* normal_alloc(size_t size, int* is_large) {
+    size_t ci = class_for_size(size);
+    if (ci < VEL_NUM_CLASSES) {
+        void* block = alloc_small_block(ci, size);
+        if (!block) {
+            errno = ENOMEM;
+            return NULL;
+        }
         *is_large = 0;
         return (char*)block + VEL_HDR_SIZE;
     }
@@ -289,6 +577,10 @@ static void* normal_alloc(size_t size, int* is_large) {
     mapped_add((uint64_t)span);
     (void)atomic_fetch_add_explicit(
         &g_stats.large_mappings, 1u, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.large_mappings_current, 1u, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(
+        &g_stats.large_bytes_current, (uint64_t)span, memory_order_relaxed);
 
     vel_hdr* hdr = (vel_hdr*)base;
     hdr->magic = VEL_MAGIC_ACTIVE;
@@ -322,6 +614,14 @@ static void normal_free(void* ptr) {
         hdr->magic = VEL_MAGIC_FREED;
         (void)munmap(hdr, span);
         mapped_sub((uint64_t)span);
+        (void)atomic_fetch_add_explicit(
+            &g_stats.mapped_bytes_reclaimed_total, (uint64_t)span,
+            memory_order_relaxed);
+        (void)atomic_fetch_sub_explicit(
+            &g_stats.large_mappings_current, 1u, memory_order_relaxed);
+        (void)atomic_fetch_sub_explicit(
+            &g_stats.large_bytes_current, (uint64_t)span,
+            memory_order_relaxed);
         return;
     }
 
@@ -332,14 +632,20 @@ static void normal_free(void* ptr) {
     }
 
     size_t ci = hdr->class_idx;
+    vel_slab* slab = (vel_slab*)hdr->raw;
+    if (!slab || slab->magic != VEL_SLAB_MAGIC || slab->class_idx != ci) {
+        (void)atomic_fetch_add_explicit(
+            &g_stats.invalid_frees, 1u, memory_order_relaxed);
+        return;
+    }
+    if (tls_push_block(ci, hdr)) return;
+
+    pthread_mutex_lock(&g_locks[ci]);
     hdr->magic = VEL_MAGIC_FREED;
     hdr->requested = 0;
     hdr->span_or_align = 0;
-    hdr->raw = NULL;
-    void* block = hdr;
-    if (!tls_push(ci, block)) {
-        push_global(ci, block);
-    }
+    slab_push_global_locked(ci, hdr);
+    pthread_mutex_unlock(&g_locks[ci]);
 }
 
 static void* aligned_alloc_internal(size_t alignment, size_t size,
@@ -370,6 +676,21 @@ static void* aligned_alloc_internal(size_t alignment, size_t size,
     *is_large = raw_large;
     return (void*)aligned_addr;
 }
+
+static size_t usable_size_of_header(const vel_hdr* hdr) {
+    if (!hdr || hdr->magic != VEL_MAGIC_ACTIVE) return 0;
+    if (hdr->flags & VEL_FLAG_ALIGNED) return (size_t)hdr->requested;
+    if (hdr->class_idx == VEL_CLASS_LARGE) {
+        size_t span = (size_t)hdr->span_or_align;
+        return span > VEL_HDR_SIZE ? span - VEL_HDR_SIZE : 0;
+    }
+    if (hdr->class_idx < VEL_NUM_CLASSES) {
+        return k_class_sizes[hdr->class_idx];
+    }
+    return 0;
+}
+
+/* ---------- public API ---------- */
 
 uint32_t velocity_alloc_abi_version(void) {
     return VELOCITY_ALLOC_ABI_VERSION;
@@ -455,19 +776,6 @@ void* velocity_alloc_aligned_alloc(size_t alignment, size_t size) {
     return ptr;
 }
 
-static size_t usable_size_of_header(const vel_hdr* hdr) {
-    if (!hdr || hdr->magic != VEL_MAGIC_ACTIVE) return 0;
-    if (hdr->flags & VEL_FLAG_ALIGNED) return (size_t)hdr->requested;
-    if (hdr->class_idx == VEL_CLASS_LARGE) {
-        size_t span = (size_t)hdr->span_or_align;
-        return span > VEL_HDR_SIZE ? span - VEL_HDR_SIZE : 0;
-    }
-    if (hdr->class_idx < VEL_NUM_CLASSES) {
-        return k_class_sizes[hdr->class_idx];
-    }
-    return 0;
-}
-
 size_t velocity_alloc_usable_size(const void* ptr) {
     if (!ptr) return 0;
     const vel_hdr* hdr =
@@ -494,9 +802,17 @@ void* velocity_alloc_realloc(void* ptr, size_t size) {
     }
 
     uint64_t old_requested = hdr->requested;
-    size_t usable = usable_size_of_header(hdr);
-    if (size <= usable) {
-        hdr->requested = size;
+    size_t old_usable = usable_size_of_header(hdr);
+    if (size <= old_usable) {
+        if (!(hdr->flags & VEL_FLAG_ALIGNED) &&
+            hdr->class_idx < VEL_NUM_CLASSES) {
+            size_t ci = hdr->class_idx;
+            pthread_mutex_lock(&g_locks[ci]);
+            hdr->requested = size;
+            pthread_mutex_unlock(&g_locks[ci]);
+        } else {
+            hdr->requested = size;
+        }
         if (size >= old_requested) {
             stats_live_add((uint64_t)size - old_requested);
         } else {
@@ -515,7 +831,8 @@ void* velocity_alloc_realloc(void* ptr, size_t size) {
             &g_stats.failures, 1u, memory_order_relaxed);
         return NULL;
     }
-    size_t copy_bytes = old_requested < size ? (size_t)old_requested : size;
+    size_t copy_bytes =
+        old_requested < size ? (size_t)old_requested : size;
     if (copy_bytes != 0u) memcpy(new_ptr, ptr, copy_bytes);
 
     stats_live_sub(old_requested);
@@ -541,59 +858,454 @@ void velocity_alloc_free(void* ptr) {
         return;
     }
     uint64_t requested = hdr->requested;
-    /* Count raw large spans directly; aligned frees release their raw block
-     * through normal_free() which must not double-count the public free. */
-    if ((hdr->flags & VEL_FLAG_ALIGNED) == 0 &&
-        hdr->class_idx == VEL_CLASS_LARGE) {
-        size_t span = (size_t)hdr->span_or_align;
-        vel_hdr* base = hdr;
-        hdr->magic = VEL_MAGIC_FREED;
-        (void)munmap(base, span);
-        mapped_sub((uint64_t)span);
-        (void)atomic_fetch_add_explicit(
-            &g_stats.free_calls, 1u, memory_order_relaxed);
-        stats_live_sub(requested);
-        return;
-    }
     normal_free(ptr);
     (void)atomic_fetch_add_explicit(
         &g_stats.free_calls, 1u, memory_order_relaxed);
     stats_live_sub(requested);
 }
 
+/* ---------- snapshot ---------- */
+
+static uint64_t percent_ppm(uint64_t numerator, uint64_t denominator) {
+    if (denominator == 0u) return 0u;
+    double ratio = (double)numerator / (double)denominator;
+    if (ratio <= 0.0) return 0u;
+    if (ratio > 1.0e12) return 1000000000000ULL;
+    return (uint64_t)(ratio * 1000000.0);
+}
+
+static uint64_t load_stat(const _Atomic uint64_t* v) {
+    return atomic_load_explicit(v, memory_order_relaxed);
+}
+
+velocity_alloc_status velocity_alloc_snapshot_get(
+    velocity_alloc_snapshot* out, size_t out_size) {
+    if (!out || out_size < VELOCITY_ALLOC_SNAPSHOT_MIN_SIZE) {
+        return VELOCITY_ALLOC_ERR_INVALID_ARGUMENT;
+    }
+    ensure_ready();
+
+    uint64_t slabs = 0, slab_bytes = 0, live_blocks = 0;
+    uint64_t cached_blocks = 0, cached_bytes = 0, live_small_usable = 0;
+    lock_all_classes();
+    lock_registry_and_caches();
+    for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
+        for (vel_slab* s = g_all_slabs[ci]; s; s = s->all_next) {
+            size_t active = 0;
+            uintptr_t start = (uintptr_t)s->base + s->blocks_offset;
+            for (size_t i = 0; i < s->block_count; ++i) {
+                const vel_hdr* hdr =
+                    (const vel_hdr*)(start + i * s->stride);
+                if (hdr->magic == VEL_MAGIC_ACTIVE) active++;
+            }
+            uint64_t cached = 0;
+            if (s->block_count >= active + s->free_blocks) {
+                cached = (uint64_t)(s->block_count - active -
+                                    s->free_blocks);
+            }
+            slabs++;
+            slab_bytes += (uint64_t)s->bytes;
+            live_blocks += active;
+            cached_blocks += cached;
+            cached_bytes += cached * (uint64_t)s->payload_size;
+            live_small_usable +=
+                (uint64_t)active * (uint64_t)s->payload_size;
+        }
+    }
+    unlock_registry_and_caches();
+    unlock_all_classes();
+
+    velocity_alloc_snapshot s;
+    memset(&s, 0, sizeof(s));
+    s.abi_version = VELOCITY_ALLOC_SNAPSHOT_ABI_VERSION;
+    s.struct_size =
+        (uint32_t)(out_size < sizeof(s) ? out_size : sizeof(s));
+    s.allocator_abi_version = VELOCITY_ALLOC_ABI_VERSION;
+    s.alloc_calls = load_stat(&g_stats.alloc_calls);
+    s.calloc_calls = load_stat(&g_stats.calloc_calls);
+    s.realloc_calls = load_stat(&g_stats.realloc_calls);
+    s.aligned_alloc_calls = load_stat(&g_stats.aligned_alloc_calls);
+    s.free_calls = load_stat(&g_stats.free_calls);
+    s.failures = load_stat(&g_stats.failures);
+    s.invalid_frees = load_stat(&g_stats.invalid_frees);
+    s.bytes_live = load_stat(&g_stats.bytes_live);
+    s.bytes_live_peak = load_stat(&g_stats.bytes_live_peak);
+    s.small_allocations = load_stat(&g_stats.small_allocations);
+    s.large_allocations = load_stat(&g_stats.large_allocations);
+    s.live_small_blocks = live_blocks;
+    s.cached_blocks = cached_blocks;
+    s.cached_bytes = cached_bytes;
+    s.slabs_current = slabs;
+    s.slabs_mapped_total = load_stat(&g_stats.slabs_mapped);
+    s.slabs_reclaimed_total = load_stat(&g_stats.slabs_reclaimed_total);
+    s.slab_bytes_current = slab_bytes;
+    s.slab_bytes_mapped_total =
+        load_stat(&g_stats.slab_bytes_mapped_total);
+    s.slab_bytes_reclaimed_total =
+        load_stat(&g_stats.slab_bytes_reclaimed_total);
+    s.large_mappings_current = load_stat(&g_stats.large_mappings_current);
+    s.large_mappings_total = load_stat(&g_stats.large_mappings);
+    s.large_bytes_current = load_stat(&g_stats.large_bytes_current);
+    uint64_t large_usable =
+        s.large_bytes_current >=
+                (uint64_t)s.large_mappings_current * VEL_HDR_SIZE
+            ? s.large_bytes_current -
+                  (uint64_t)s.large_mappings_current * VEL_HDR_SIZE
+            : 0u;
+    /* One underlying raw block/mapping per public live allocation. */
+    s.live_allocations = live_blocks + s.large_mappings_current;
+    s.bytes_usable_live = live_small_usable + large_usable;
+    s.mapped_bytes_current = load_stat(&g_stats.mapped_bytes_current);
+    s.mapped_bytes_peak = load_stat(&g_stats.mapped_bytes_peak);
+    s.reclaimed_bytes_total =
+        load_stat(&g_stats.mapped_bytes_reclaimed_total);
+    s.retained_bytes_current =
+        slab_bytes > live_small_usable ? slab_bytes - live_small_usable : 0u;
+    s.fragmentation_overhead_bytes =
+        s.bytes_usable_live > s.bytes_live
+            ? s.bytes_usable_live - s.bytes_live
+            : 0u;
+    s.fragmentation_ratio_ppm =
+        s.bytes_live ? percent_ppm(s.bytes_usable_live, s.bytes_live)
+                     : 1000000ULL;
+    s.retained_ratio_ppm =
+        slab_bytes ? percent_ppm(s.retained_bytes_current, slab_bytes) : 0u;
+
+    size_t write_size = out_size < sizeof(s) ? out_size : sizeof(s);
+    memcpy(out, &s, write_size);
+    return VELOCITY_ALLOC_OK;
+}
+
+/* ---------- verification ---------- */
+
+typedef struct verify_ctx {
+    velocity_alloc_status first;
+    uint32_t errors;
+    char message[160];
+} verify_ctx;
+
+static void verify_fail(verify_ctx* v, velocity_alloc_status status,
+                        const char* fmt, ...) {
+    v->errors++;
+    if (v->first == VELOCITY_ALLOC_OK) {
+        v->first = status;
+        va_list ap;
+        va_start(ap, fmt);
+        (void)vsnprintf(v->message, sizeof(v->message), fmt, ap);
+        va_end(ap);
+    }
+}
+
+static int slab_locate_block(const vel_slab* slab, const void* block,
+                             size_t* index_out) {
+    uintptr_t start = (uintptr_t)slab->base + slab->blocks_offset;
+    uintptr_t end = (uintptr_t)slab->base + slab->bytes;
+    uintptr_t addr = (uintptr_t)block;
+    if (addr < start || addr >= end) return 0;
+    size_t off = (size_t)(addr - start);
+    if (slab->stride == 0u || (off % slab->stride) != 0u) return 0;
+    size_t idx = off / slab->stride;
+    if (idx >= slab->block_count) return 0;
+    if (index_out) *index_out = idx;
+    return 1;
+}
+
+static vel_slab* find_slab_for_block_locked(size_t ci, const void* block) {
+    uintptr_t addr = (uintptr_t)block;
+    for (vel_slab* s = g_all_slabs[ci]; s; s = s->all_next) {
+        uintptr_t start = (uintptr_t)s->base + s->blocks_offset;
+        uintptr_t end = (uintptr_t)s->base + s->bytes;
+        if (addr >= start && addr < end) {
+            if (slab_locate_block(s, block, NULL)) return s;
+        }
+    }
+    return NULL;
+}
+
+velocity_alloc_status velocity_alloc_verify(
+    velocity_alloc_verify_report* report, size_t report_size) {
+    if (report && report_size < VELOCITY_ALLOC_VERIFY_MIN_SIZE) {
+        return VELOCITY_ALLOC_ERR_INVALID_ARGUMENT;
+    }
+    ensure_ready();
+
+    verify_ctx v;
+    memset(&v, 0, sizeof(v));
+    v.first = VELOCITY_ALLOC_OK;
+
+    uint64_t total_slabs = 0, total_blocks = 0, total_live = 0;
+    uint64_t total_free = 0, total_cached = 0, total_nodes = 0;
+    uint64_t total_slab_bytes = 0;
+
+    lock_all_classes();
+    lock_registry_and_caches();
+
+    for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
+        for (vel_slab* s = g_all_slabs[ci]; s; s = s->all_next) {
+            s->verify_cached = 0;
+        }
+    }
+
+    /* Validate TLS cache ownership and mark per-slab cached entry counts. */
+    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
+        for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
+            if (t->count[ci] > VEL_TLS_CACHE_CAP) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
+                            "cache class %zu count %u exceeds cap", ci,
+                            (unsigned)t->count[ci]);
+            }
+            size_t limit = t->count[ci];
+            if (limit > VEL_TLS_CACHE_CAP) limit = VEL_TLS_CACHE_CAP;
+            for (size_t j = 0; j < limit; ++j) {
+                void* block = t->entries[ci][j];
+                if (!block) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
+                                "cache class %zu slot %zu NULL", ci, j);
+                    continue;
+                }
+                vel_slab* slab =
+                    find_slab_for_block_locked(ci, block);
+                if (!slab) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
+                                "cache class %zu slot %zu block not in class "
+                                "slab", ci, j);
+                    continue;
+                }
+                vel_hdr* hdr = (vel_hdr*)block;
+                if (hdr->magic != VEL_MAGIC_FREED ||
+                    hdr->class_idx != ci || hdr->raw != slab ||
+                    hdr->flags != 0) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
+                                "cache class %zu slot %zu header mismatch",
+                                ci, j);
+                    continue;
+                }
+                slab->verify_cached++;
+            }
+        }
+    }
+
+    /* Validate every slab and its blocks/free list. */
+    for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
+        size_t expected_stride = align_up(
+            VEL_HDR_SIZE + k_class_sizes[ci], VEL_MIN_ALIGN);
+        for (vel_slab* s = g_all_slabs[ci]; s; s = s->all_next) {
+            total_slabs++;
+            if (s->magic != VEL_SLAB_MAGIC) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_SLAB_METADATA,
+                            "class %zu slab %p bad magic", ci, (void*)s);
+                continue;
+            }
+            if (s->class_idx != ci) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_SIZE_CLASS,
+                            "slab %p class_idx %u expected %zu", (void*)s,
+                            (unsigned)s->class_idx, ci);
+            }
+            if (s->base != (void*)s || s->bytes == 0u ||
+                s->blocks_offset < sizeof(vel_slab) ||
+                (s->blocks_offset % VEL_MIN_ALIGN) != 0u ||
+                s->blocks_offset >= s->bytes) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_SLAB_METADATA,
+                            "class %zu slab %p geometry invalid", ci,
+                            (void*)s);
+                s->verify_cached = 0;
+                continue;
+            }
+            if (s->payload_size != k_class_sizes[ci] ||
+                s->stride != expected_stride) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_SIZE_CLASS,
+                            "class %zu slab %p payload/stride mismatch", ci,
+                            (void*)s);
+            }
+            /* Guard corrupted stride before dividing; verification must
+             * report bad metadata rather than fault on it. */
+            size_t expected_blocks =
+                s->stride ? (s->bytes - s->blocks_offset) / s->stride : 0u;
+            if (s->stride == 0u || expected_blocks == 0u ||
+                expected_blocks != s->block_count ||
+                s->block_count > VEL_MAX_SLAB_BLOCKS) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_SLAB_METADATA,
+                            "class %zu slab %p block_count %zu expected %zu",
+                            ci, (void*)s, s->block_count, expected_blocks);
+                s->verify_cached = 0;
+                continue;
+            }
+            total_slab_bytes += (uint64_t)s->bytes;
+
+            uint64_t bits[VEL_VERIFY_BITMAP_WORDS];
+            memset(bits, 0, sizeof(bits));
+            size_t nodes = 0;
+            void* node = s->free_list;
+            int list_broken = 0;
+            while (node) {
+                size_t idx = 0;
+                if (nodes >= s->block_count) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_FREE_LIST,
+                                "class %zu slab %p free list cycle/too long",
+                                ci, (void*)s);
+                    list_broken = 1;
+                    break;
+                }
+                if (!slab_locate_block(s, node, &idx)) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_FREE_LIST,
+                                "class %zu slab %p free node %p invalid", ci,
+                                (void*)s, node);
+                    list_broken = 1;
+                    break;
+                }
+                uint64_t mask = 1ULL << (idx % 64u);
+                if (bits[idx / 64u] & mask) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_FREE_LIST,
+                                "class %zu slab %p free node %p duplicate",
+                                ci, (void*)s, node);
+                    list_broken = 1;
+                    break;
+                }
+                bits[idx / 64u] |= mask;
+                vel_hdr* hdr = (vel_hdr*)node;
+                if (hdr->magic != VEL_MAGIC_FREED ||
+                    hdr->class_idx != ci || hdr->raw != s) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_FREE_LIST,
+                                "class %zu slab %p free node %p header bad",
+                                ci, (void*)s, node);
+                }
+                nodes++;
+                node = *(void**)((char*)node + VEL_HDR_SIZE);
+            }
+            total_nodes += nodes;
+            if (!list_broken) {
+                if (nodes != s->free_blocks) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_ACCOUNTING,
+                                "class %zu slab %p free_blocks %zu list %zu",
+                                ci, (void*)s, s->free_blocks, nodes);
+                }
+                if (nodes + s->outstanding != s->block_count) {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_ACCOUNTING,
+                                "class %zu slab %p free list/outstanding "
+                                "mismatch", ci, (void*)s);
+                }
+            }
+
+            size_t active = 0, freed_not_free = 0;
+            uintptr_t start =
+                (uintptr_t)s->base + s->blocks_offset;
+            for (size_t i = 0; i < s->block_count; ++i) {
+                vel_hdr* hdr = (vel_hdr*)(start + i * s->stride);
+                if (hdr->magic == VEL_MAGIC_ACTIVE) {
+                    if (hdr->class_idx != ci || hdr->raw != s ||
+                        hdr->flags != 0 ||
+                        hdr->requested > s->payload_size) {
+                        verify_fail(&v, VELOCITY_ALLOC_ERR_SLAB_METADATA,
+                                    "class %zu slab %p active block %zu bad",
+                                    ci, (void*)s, i);
+                    }
+                    active++;
+                } else if (hdr->magic == VEL_MAGIC_FREED) {
+                    if (hdr->class_idx != ci || hdr->raw != s) {
+                        verify_fail(&v, VELOCITY_ALLOC_ERR_SLAB_METADATA,
+                                    "class %zu slab %p freed block %zu bad",
+                                    ci, (void*)s, i);
+                    }
+                    if (!(bits[i / 64u] & (1ULL << (i % 64u)))) {
+                        freed_not_free++;
+                    }
+                } else {
+                    verify_fail(&v, VELOCITY_ALLOC_ERR_SLAB_METADATA,
+                                "class %zu slab %p block %zu magic bad", ci,
+                                (void*)s, i);
+                }
+            }
+            if (s->outstanding != active + freed_not_free) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_ACCOUNTING,
+                            "class %zu slab %p outstanding %zu computed %zu",
+                            ci, (void*)s, s->outstanding,
+                            active + freed_not_free);
+            }
+            if (freed_not_free != (size_t)s->verify_cached) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
+                            "class %zu slab %p cached blocks %zu cache scan "
+                            "%u",
+                            ci, (void*)s, freed_not_free,
+                            (unsigned)s->verify_cached);
+            }
+            if (active + nodes + freed_not_free != s->block_count) {
+                verify_fail(&v, VELOCITY_ALLOC_ERR_ACCOUNTING,
+                            "class %zu slab %p block total mismatch", ci,
+                            (void*)s);
+            }
+            total_blocks += s->block_count;
+            total_live += active;
+            total_cached += freed_not_free;
+            total_free += nodes;
+            s->verify_cached = 0;
+        }
+    }
+
+    uint64_t stat_slabs =
+        atomic_load_explicit(&g_stats.slabs_current, memory_order_relaxed);
+    uint64_t stat_slab_bytes =
+        atomic_load_explicit(&g_stats.slab_bytes_current,
+                             memory_order_relaxed);
+    if (stat_slabs != total_slabs) {
+        verify_fail(&v, VELOCITY_ALLOC_ERR_ACCOUNTING,
+                    "slabs_current stat %llu walked %llu",
+                    (unsigned long long)stat_slabs,
+                    (unsigned long long)total_slabs);
+    }
+    if (stat_slab_bytes != total_slab_bytes) {
+        verify_fail(&v, VELOCITY_ALLOC_ERR_ACCOUNTING,
+                    "slab_bytes_current stat %llu walked %llu",
+                    (unsigned long long)stat_slab_bytes,
+                    (unsigned long long)total_slab_bytes);
+    }
+
+    unlock_registry_and_caches();
+    unlock_all_classes();
+
+    if (report) {
+        velocity_alloc_verify_report r;
+        memset(&r, 0, sizeof(r));
+        r.abi_version = VELOCITY_ALLOC_VERIFY_ABI_VERSION;
+        r.struct_size = (uint32_t)sizeof(r);
+        r.ok = (v.errors == 0u) ? 1u : 0u;
+        r.error_count = v.errors;
+        r.first_status = (uint32_t)v.first;
+        r.slabs_checked = total_slabs;
+        r.blocks_checked = total_blocks;
+        r.live_blocks_checked = total_live;
+        r.free_blocks_checked = total_free;
+        r.cached_blocks_checked = total_cached;
+        r.free_list_nodes_checked = total_nodes;
+        if (v.errors != 0u) {
+            (void)snprintf(r.message, sizeof(r.message), "%s", v.message);
+        }
+        size_t write_size =
+            report_size < sizeof(r) ? report_size : sizeof(r);
+        memcpy(report, &r, write_size);
+    }
+    return v.first;
+}
+
+/* ---------- legacy stats API ---------- */
+
 void velocity_alloc_get_stats(velocity_alloc_stats* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->alloc_calls = atomic_load_explicit(
-        &g_stats.alloc_calls, memory_order_relaxed);
-    out->calloc_calls = atomic_load_explicit(
-        &g_stats.calloc_calls, memory_order_relaxed);
-    out->realloc_calls = atomic_load_explicit(
-        &g_stats.realloc_calls, memory_order_relaxed);
-    out->aligned_alloc_calls = atomic_load_explicit(
-        &g_stats.aligned_alloc_calls, memory_order_relaxed);
-    out->free_calls = atomic_load_explicit(
-        &g_stats.free_calls, memory_order_relaxed);
-    out->failures = atomic_load_explicit(
-        &g_stats.failures, memory_order_relaxed);
-    out->invalid_frees = atomic_load_explicit(
-        &g_stats.invalid_frees, memory_order_relaxed);
-    out->bytes_live = atomic_load_explicit(
-        &g_stats.bytes_live, memory_order_relaxed);
-    out->bytes_live_peak = atomic_load_explicit(
-        &g_stats.bytes_live_peak, memory_order_relaxed);
-    out->small_allocations = atomic_load_explicit(
-        &g_stats.small_allocations, memory_order_relaxed);
-    out->large_allocations = atomic_load_explicit(
-        &g_stats.large_allocations, memory_order_relaxed);
-    out->slabs_mapped = atomic_load_explicit(
-        &g_stats.slabs_mapped, memory_order_relaxed);
-    out->large_mappings = atomic_load_explicit(
-        &g_stats.large_mappings, memory_order_relaxed);
-    out->mapped_bytes_current = atomic_load_explicit(
-        &g_stats.mapped_bytes_current, memory_order_relaxed);
-    out->mapped_bytes_peak = atomic_load_explicit(
-        &g_stats.mapped_bytes_peak, memory_order_relaxed);
+    out->alloc_calls = load_stat(&g_stats.alloc_calls);
+    out->calloc_calls = load_stat(&g_stats.calloc_calls);
+    out->realloc_calls = load_stat(&g_stats.realloc_calls);
+    out->aligned_alloc_calls = load_stat(&g_stats.aligned_alloc_calls);
+    out->free_calls = load_stat(&g_stats.free_calls);
+    out->failures = load_stat(&g_stats.failures);
+    out->invalid_frees = load_stat(&g_stats.invalid_frees);
+    out->bytes_live = load_stat(&g_stats.bytes_live);
+    out->bytes_live_peak = load_stat(&g_stats.bytes_live_peak);
+    out->small_allocations = load_stat(&g_stats.small_allocations);
+    out->large_allocations = load_stat(&g_stats.large_allocations);
+    out->slabs_mapped = load_stat(&g_stats.slabs_mapped);
+    out->large_mappings = load_stat(&g_stats.large_mappings);
+    out->mapped_bytes_current = load_stat(&g_stats.mapped_bytes_current);
+    out->mapped_bytes_peak = load_stat(&g_stats.mapped_bytes_peak);
 }
 
 void velocity_alloc_reset_stats(void) {
@@ -605,9 +1317,6 @@ void velocity_alloc_reset_stats(void) {
     atomic_store_explicit(&g_stats.free_calls, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_stats.failures, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_stats.invalid_frees, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_stats.bytes_live, 0u, memory_order_relaxed);
-    atomic_store_explicit(
-        &g_stats.bytes_live_peak, 0u, memory_order_relaxed);
     atomic_store_explicit(
         &g_stats.small_allocations, 0u, memory_order_relaxed);
     atomic_store_explicit(
@@ -616,7 +1325,18 @@ void velocity_alloc_reset_stats(void) {
     atomic_store_explicit(
         &g_stats.large_mappings, 0u, memory_order_relaxed);
     atomic_store_explicit(
-        &g_stats.mapped_bytes_current, 0u, memory_order_relaxed);
+        &g_stats.slabs_reclaimed_total, 0u, memory_order_relaxed);
     atomic_store_explicit(
-        &g_stats.mapped_bytes_peak, 0u, memory_order_relaxed);
+        &g_stats.slab_bytes_mapped_total, 0u, memory_order_relaxed);
+    atomic_store_explicit(
+        &g_stats.slab_bytes_reclaimed_total, 0u, memory_order_relaxed);
+    atomic_store_explicit(
+        &g_stats.mapped_bytes_reclaimed_total, 0u, memory_order_relaxed);
+    /* Current gauges stay accurate; peaks restart from current values. */
+    uint64_t live = load_stat(&g_stats.bytes_live);
+    uint64_t mapped = load_stat(&g_stats.mapped_bytes_current);
+    atomic_store_explicit(
+        &g_stats.bytes_live_peak, live, memory_order_relaxed);
+    atomic_store_explicit(
+        &g_stats.mapped_bytes_peak, mapped, memory_order_relaxed);
 }
