@@ -42,8 +42,13 @@ header with magic/class/requested metadata for realloc, usable size and double-f
 
 Freed blocks go through per-thread caches (capacity 16/class, protected by a small spin lock
 visible to snapshot/verify/flush) and overflow to per-slab global free lists under 64-byte
-padded per-class mutexes; pthread key destructors flush caches and fold per-thread stats on
-thread exit. Each slab tracks `outstanding` blocks (live + TLS-cached) under its class lock;
+padded per-class atomic spinlocks; pthread key destructors flush caches and fold per-thread
+stats on thread exit. Small blocks carry the allocating thread-cache token as a hint
+(compared only for pointer inequality, never dereferenced): when a remote free overflows a
+full cache, the freeing thread flushes the whole class cache (<=16 blocks) under one class
+lock and retains the new block as cache entry 0, preserving the cap-16/ownership semantics;
+same-thread overflow keeps the one-block global push. Each slab tracks `outstanding` blocks
+(live + TLS-cached) under its class lock;
 TLS cache hits/fills do not change it. When `outstanding` reaches zero and the global free
 list contains every block, the slab is removed from class lists and `munmap`ed in O(1), so
 active allocations or TLS cache references are never reclaimed. Phase 17 keeps per-thread
@@ -51,7 +56,10 @@ operation/byte statistics in TLS and folds them into global totals on snapshot/s
 and teardown rather than doing shared atomic RMWs per call; `ensure_ready()` has a registered
 fast path; size-class lookup (`class_for_size`) is O(1); small-block headers use atomic
 `magic`/`requested` for race-free snapshot/verify reads and leave immutable fields unchanged
-on pop/push. Verification freezes caches in lock order class locks ascending -> registry ->
+on pop/push. Phase 18 adds remote-free overflow batching plus 64-byte-padded class
+spinlocks, publishing the TLS-cache token before ACTIVE release and reading it after ACTIVE
+acquire; verification/snapshot ignore the token and stale/reused tokens safely degrade to
+the same-thread overflow path. Verification freezes caches in lock order class locks ascending -> registry ->
 cache locks. Partially used slabs stay mapped; partial-slab page `madvise` decommit is
 deliberately not implemented because embedded slab descriptors, inline free-list links in
 freed payloads, potentially page-straddling blocks, and TLS-cached headers that must remain
@@ -95,12 +103,15 @@ Velocity Memory runs in a child linked directly against its C ABI and is include
 explicitly enabled. Any child failure, timeout or missing library is reported per allocator
 without affecting the parent or other children.
 
-Schema v4 `velocity-allocator-bench` preserves schema v3 fields (`--probe`, comma-separated
-`--threads LIST` multithread scaling with worker start gate and scaling relative to 1 thread)
-and adds `scaling_efficiency`, a deterministic `contention` phase (`hot_small_class` and
-`cross_thread_free` SPSC ring handoff), and `partial_decommit_supported`/
-`partial_decommit_bytes` reclamation fields. Default `--threads` is `1,2,4,8`; 16+ threads
-are accepted for oversubscription checks. `--probe` performs a tiny isolated load/use check
+Schema v5 `velocity-allocator-bench` is additive over v4: it preserves schema v4 fields
+(`--probe`, comma-separated `--threads LIST` multithread scaling with worker start gate,
+`scaling_vs_1_thread`, `scaling_efficiency`, `hot_small_class` and `cross_thread_free`
+contention, `partial_decommit_supported`/`partial_decommit_bytes`) and adds four
+deterministic contention workloads: `hot_small_classes` (rotating 16..128 B classes),
+`batched_handoff` (batched random-size SPSC ring), `remote_free_exchange` (bulk
+alloc/remote-free rounds with barriers) and `thread_churn` (repeated create/join waves
+exiting with populated caches). Default `--threads` is `1,2,4,8`; 16+ threads are accepted
+for oversubscription checks. `--probe` performs a tiny isolated load/use check
 for availability reporting. The allocator TSan build option is `VELOCITY_ENABLE_TSAN=ON`
 (mutually exclusive with ASan/UBSan); CI runs allocator TSan and opt-in shim jobs.
 

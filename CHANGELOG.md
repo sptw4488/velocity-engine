@@ -2,7 +2,7 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
-## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation + Phase 17 performance
+## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation, Phase 17 performance + Phase 18 cross-thread performance
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
   `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), locked per-thread free
@@ -62,6 +62,26 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 - CMake `VELOCITY_ENABLE_TSAN=ON` option (mutually exclusive with sanitizers) and CI jobs:
   `allocator-tsan` (Clang TSan `alloc_unit` + `alloc_bench_smoke`) and `memory-shim`
   (opt-in shim build + 37 tests).
+- Phase 18 Velocity Memory cross-thread performance:
+  - Small-block headers store the allocating thread-cache token as a batching hint
+    (`span_or_align`, published before ACTIVE release and read after ACTIVE acquire;
+    compared only for pointer inequality, never dereferenced).
+  - Remote free overflow on a full cache flushes all cached blocks (<=16) to global slab
+    free lists under one class-lock acquisition and retains the new block as cache entry 0;
+    same-thread overflow keeps the one-block global push, preserving cache cap-16/ownership
+    semantics, slab `outstanding` accounting, snapshot/verify and ABI v2.
+  - Per-class locks replaced with 64-byte-padded atomic spinlocks (`vel_class_lock`, 64-byte
+    static assert; acquire exchange, relaxed spin + pause, `sched_yield` fallback, release).
+  - `velocity-allocator-bench` schema v5 (additive over v4): adds `hot_small_classes`,
+    `batched_handoff`, `remote_free_exchange`, `thread_churn` contention workloads while
+    preserving all schema-v4 fields/workloads/seeds; `tests/test_memory_eval.sh` asserts 5.
+  - Extended `tests/test_alloc.c` with A-alloc/B-free across all small classes + large spans
+    and 4-producer/1-freer, 4-producer/4-consumer bounded-queue MPMC, and remote-free
+    reclamation/thread-exit-with-pending-frees/periodic-flush/concurrent verify churn tests.
+  - Rejected: class-only spinlock without remote batching (no consistent standard-benchmark
+    gain, ring collapse unchanged); batch TLS refill, same-thread batch flush and
+    owner-aware remote-free-into-allocator-cache (change documented semantics/lifetimes);
+    partial-slab `madvise` remains unimplemented for safety reasons.
 
 ### Changed
 - Velocity Memory freed small blocks are cached per thread (cap 16/class) with a spin lock
@@ -82,6 +102,15 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   exist, and historical rc1 checklist status is marked as historical.
 
 ### Verification
+- Phase 18 final tree: GCC Release `-Werror` 36/36, GCC strict 36/36, Clang 36/36,
+  ASan/UBSan 36/36, scoped LSan 33/33 (3 Vulkan/Proton tests excluded due to third-party
+  `libVkLayer_pacer.so`), Clang TSan direct `test_alloc` passed + `alloc_unit`/
+  `alloc_bench_smoke` 2/2, opt-in shim build 37/37 with `shim selftest PASS
+  (blocks_checked=185 errors=0)` repeated 5x, `memory_eval|alloc_bench` 7/7, schema-v5
+  benchmark smoke parsed 24 contention entries with `verify_ok=true`, `git diff --check`
+  clean. Profile A (3 reps) and B (5 reps) medians: `remote_free_exchange` +12–30% and
+  `thread_churn` +37–44% vs Phase 17 with identical schema-v5 harness/flags; standard 1T
+  ~1.4% token cost; isolated producer/consumer ~3.6x faster under `perf stat`.
 - Phase 17 final tree: GCC Release `-Werror` 36/36, GCC strict 36/36, Clang 36/36,
   ASan/UBSan 36/36, scoped LSan 33/33 (3 Vulkan/Proton tests excluded due to third-party
   `libVkLayer_pacer.so`), Clang TSan `alloc_unit` + `alloc_bench_smoke` 2/2 (direct

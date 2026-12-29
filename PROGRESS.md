@@ -391,3 +391,85 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   benchmark is synthetic non-isolated single-host
   microbenchmark (16T oversubscribed, glibc inv 1 variance) with timer overhead included; no
   game/application performance claim.
+
+## Session 14 — Phase 18: Velocity Memory Cross-Thread Performance
+- Starting state: `main` at `4e5f904b836ea5e1b8355a8891290a4258a2d67d` (Phase 17 docs commit),
+  clean tree, ABI v2, schema v4 baseline captured in `/tmp/opencode/p18_base_*.json`.
+- Root-cause investigation:
+  - Legacy `cross_thread_free` 64-slot SPSC ring is ring/handoff/yield dominated; every
+    allocator including glibc/jemalloc collapses at 2T, so it is a poor signal of
+    allocator-only remote-free work. Velocity TLS hits were ~100%.
+  - Isolated producer/consumer probes exposed per-class mutex contention on remote-free cache
+    overflow and allocation miss. Mode5 batch64 repeated 5-run medians (2T, 300k ops):
+    base 2.27M, remote batching 8.40M, spinlock-only 6.37M, remote+spin 9.95M calls/s.
+    `perf stat` on mode5 batch64: baseline 582.3M cycles / 116.8M instructions / 7,773
+    cache misses / 378,153 branch misses / 0.2412 s; Phase 18 243.3M cycles / 87.5M
+    instructions / 5,144 cache misses / 138,155 branch misses / 0.06636 s (~3.6x faster).
+  - `perf record` sampling blocked by `kernel.perf_event_paranoid=2`; `perf stat` works.
+- Allocator implementation (`src/alloc/alloc.c`):
+  - Small-block `span_or_align` stores the allocating thread-cache token (written before
+    ACTIVE release, read after ACTIVE acquire; pointer inequality only, never dereferenced;
+    refreshed on pop/global alloc); stale/reused tokens safely fall back to same-thread path.
+  - `tls_overflow_remote` handles full-cache overflow on remotely allocated blocks: takes
+    class then cache lock with existing lock order, pushes all cached blocks (<=16) to global
+    slab free lists under one class lock, retains the newly freed block as cache entry 0.
+    Preserves cap-16/class, ownership, slab `outstanding`, flush/reclamation, snapshot/verify
+    and ABI v2. Same-thread overflow keeps one-block global push.
+  - Per-class locks replaced with 64-byte-padded atomic spinlocks (`vel_class_lock`: atomic
+    exchange acquire, relaxed spin + pause with `sched_yield` fallback after 128 spins,
+    release unlock; 64-byte static assert).
+  - Rejected: class-only spinlock without batching (no consistent standard gain, ring
+    collapse unchanged); batch TLS refill, same-thread batch flush, and owner-aware
+    remote-free-into-allocator-cache (change documented cache/lifetime/test semantics).
+    Partial-slab `madvise` remains unimplemented (unsafe with embedded metadata/inline
+    free-list/page-straddling blocks/readable TLS headers); only idle slabs `munmap`.
+- Benchmark (`src/alloc/allocator_bench.c`, schema 5 additive over 4): preserves all
+  schema-v4 fields/workloads/seeds and adds `hot_small_classes`, `batched_handoff`,
+  `remote_free_exchange`, `thread_churn` contention workloads (6 total, 24 entries at
+  threads 1,2,4,8). `tests/test_memory_eval.sh` asserts schema 5. Comparison binaries
+  `bench_p18` and `bench_p17` built with identical GCC 16.2.1 Release flags; `bench_p17`
+  links exact Phase 17 `alloc_head.c` with same schema-v5 harness.
+- Tests (`tests/test_alloc.c`, existing tests unchanged): Phase 18 A-alloc/B-free across all
+  40 small classes + large spans with overflow and 4-producer/1-freer; 4-producer/4-consumer
+  bounded mutex/cond queue MPMC; 6-round 4-remote-freer reclamation/churn with periodic
+  flushes, thread exit with pending remote frees and concurrent snapshot/verify. All included
+  in allocator TSan scope; no test weakened.
+- Benchmark matrix (independent processes, `--operations 300000 --frag-blocks 4096
+  --runs 3 --threads 1,2,4,8 --json`; glibc 2.44, jemalloc 5.4.0, gperftools 2.19.3
+  tcmalloc/tcmalloc-minimal; mimalloc unavailable):
+  - Profile A (real desktop load, 3 reps x 6 allocators, 18 invocations, 40.1 s, order
+    p18/p17/glibc/jemalloc/tcmalloc/tcmalloc-minimal; loadavg1 median 1.78, freq median
+    2,000.25 MHz, TCPU median 50.05 C, governor powersave/no_turbo=0/cooling 0; desktop apps
+    Firefox/opencode/serein/Xorg/alacritty left running).
+  - Profile B (lower-background reference, reversed order, 5 reps x 6 = 30 invocations,
+    66.1 s; loadavg1 median 2.52, freq median 1,999.85 MHz, TCPU median 53.05 C; not fully
+    quiescent because apps were not closed and power config unchanged).
+  - All 48 JSONs schema 5, verify_ok=true, zero stderr. Phase 18 vs Phase 17 medians:
+    `remote_free_exchange` +14.4/+14.4/+30.0/+3.8% (A) and +11.8/+24.7/+19.0/+4.5% (B) at
+    1/2/4/8T; `thread_churn` +11.5/+40.0/+39.4/+42.1% (A) and +9.7/+37.2/+36.7/+44.2% (B).
+    Ring/hot-class workloads noisy or flat (no gain claimed). Standard single-thread
+    summary throughput ~32.50M -> 32.06M (A) / 32.54M -> 32.03M (B) (~1.4% token cost);
+    free P95/P99 61/80 vs 63/86 ns (A), 61/82 vs 64/84 ns (B); no meaningful ordinary-path
+    regression. Velocity RSS 2,940/13,360/2,940 kB, 165 slabs / 10,813,440 bytes reclaimed
+    ratio 1.0, retained/cached 0, partial false/0, verify true. Full competitor tables and
+    limitations in `BENCHMARK_RESULTS.md`.
+- Verification on final tree (GCC 16.2.1, Clang 23.1.7, CachyOS 7.4.0-1-cachyos x86_64):
+  - GCC Release `-Werror` (`build`): 36/36.
+  - GCC strict Release `-Werror` (`build-strict`): 36/36.
+  - Clang Release `-Werror` (`build-clang`): 36/36.
+  - ASan/UBSan (`build-asan`, detect_leaks=0): 36/36; scoped LSan (detect_leaks=1 excluding
+    `vulkan_layer_smoke|vulkan_swapchain_smoke|proton_env_preservation`): 33/33.
+  - Clang TSan (`build-tsan`, halt_on_error=1:second_deadlock_stack=1): direct `test_alloc`
+    passed; `ctest -R '^(alloc_unit|alloc_bench_smoke)$'` 2/2.
+  - Opt-in shim (`build-shim`): 37/37; `tests/test_shim.sh` absolute paths repeated 5x all
+    `shim selftest PASS (blocks_checked=185 errors=0)`.
+  - `ctest -R 'memory_eval|alloc_bench'` 7/7; manual schema-v5 benchmark smoke parsed schema
+    5, verify_ok=true, 24 contention entries across 6 workloads, partial false; `git diff
+    --check` clean.
+- Remaining limitations: velocity still trails jemalloc/tcmalloc-minimal in absolute
+  single-thread and contention throughput; short contention phases have high variance and
+  harness ring/barrier overhead; profile B still non-isolated desktop; partial-slab madvise
+  not implemented; mimalloc unavailable; PSI absent; perf record blocked; no game/FPS claim.
+  Recommended Phase 19: longer/steady-state remote-free benchmark workloads and/or targeted
+  fast-path/slab lock improvements only if profiling shows allocator-owned cost beyond
+  harness noise; evaluate allocation-side misses and multi-class contention conservatively.

@@ -8,13 +8,24 @@
  *  - Per-thread free caches (capacity 16/class) take a tiny owner-local
  *    spin lock on the hot path so snapshot/verify can freeze every cache in a
  *    consistent lock order without racing owner reads/writes. Per-class
- *    padded mutexes protect slab lists and global per-slab free lists and are
- *    only taken on a cache miss (one block), cache overflow (one block) or
- *    explicit flush (up to 16 blocks per class). Batch pop/refill and
- *    flush-on-overflow were measured but reverted because they change the
- *    documented cache-cap/ownership semantics covered by allocator tests.
+ *    64-byte-padded spin locks protect slab lists and global per-slab free
+ *    lists and are taken on a cache miss (one block), cache overflow, or
+ *    explicit flush.
+ *  - Remote-free overflow handling: small-block headers carry the allocating
+ *    thread cache token in their otherwise-unused small-block span field.
+ *    The token is only compared for equality, never dereferenced, so thread
+ *    exit or TLS address reuse degrades to the safe same-thread path. When a
+ *    cache overflows on a block allocated by another thread, the freeing
+ *    thread flushes its whole class cache (<=16 blocks) to global slab free
+ *    lists under one class-lock acquisition and retains the new block as the
+ *    first cache entry. This preserves the per-thread cap of 16 and slab
+ *    outstanding ownership accounting while amortizing the class lock across
+ *    a batch. Same-thread overflow keeps the documented one-block global push
+ *    (cache stays full at 16), and batch allocation refill is not used because
+ *    prefetched blocks would remain TLS-owned after allocation bursts, changing
+ *    the existing flush/reclamation expectations.
  *  - Each slab tracks its outstanding (live + TLS-cached) block count under
- *    the class mutex; TLS cache hit/fill transitions do not change it. A slab
+ *    the class lock; TLS cache hit/fill transitions do not change it. A slab
  *    is reclaimed only when outstanding and global free-list accounting show
  *    every block is free, so no live block or TLS cache reference exists;
  *    reclamation removes the slab from the class lists and munmaps it (O(1),
@@ -82,7 +93,8 @@ typedef struct vel_hdr {
     uint16_t class_idx;
     uint16_t flags;
     _Atomic uint64_t requested;
-    uint64_t span_or_align; /* large: mapping span; aligned: alignment */
+    uint64_t span_or_align; /* large: mapping span; aligned: alignment;
+                               small: allocating thread cache token */
     void* raw;              /* small: owning slab; aligned: underlying raw ptr */
 } vel_hdr;
 
@@ -106,7 +118,7 @@ typedef struct vel_slab {
     void* free_list;   /* global free blocks, protected by class lock */
     size_t free_blocks;
     /* Blocks owned by live allocations or TLS caches (not on free_list).
-     * Protected by the per-class mutex: TLS moves between live and cached do
+     * Protected by the per-class lock: TLS moves between live and cached do
      * not change this count; global alloc/free/flush transitions do. */
     size_t outstanding;
     uint32_t verify_cached; /* legacy scratch field, unused */
@@ -138,15 +150,36 @@ typedef struct vel_tls_cache {
 
 static _Thread_local _Alignas(64) vel_tls_cache g_tls;
 
-typedef union vel_class_lock {
-    pthread_mutex_t mutex;
-    unsigned char pad[64];
+typedef struct vel_class_lock {
+    _Atomic int locked;
+    unsigned char pad[60];
 } vel_class_lock;
-_Static_assert(sizeof(vel_class_lock) >= sizeof(pthread_mutex_t),
-               "class lock padding");
+_Static_assert(sizeof(vel_class_lock) == 64u, "class lock padding");
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static _Alignas(64) vel_class_lock g_locks[VEL_NUM_CLASSES];
+
+static void class_lock(size_t ci) {
+    _Atomic int* l = &g_locks[ci].locked;
+    unsigned spins = 0;
+    while (atomic_exchange_explicit(l, 1, memory_order_acquire) != 0) {
+        while (atomic_load_explicit(l, memory_order_relaxed) != 0) {
+            if (++spins > 128u) {
+                sched_yield();
+                spins = 0;
+            } else {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+    }
+}
+
+static void class_unlock(size_t ci) {
+    atomic_store_explicit(&g_locks[ci].locked, 0, memory_order_release);
+}
+
 static vel_slab* g_all_slabs[VEL_NUM_CLASSES];
 static vel_slab* g_avail_slabs[VEL_NUM_CLASSES];
 static pthread_mutex_t g_registry_lock;
@@ -396,7 +429,7 @@ static void fold_cache_stats_locked(vel_tls_cache* t) {
 
 static void init_global(void) {
     for (size_t i = 0; i < VEL_NUM_CLASSES; ++i) {
-        pthread_mutex_init(&g_locks[i].mutex, NULL);
+        g_locks[i].locked = 0;
         g_all_slabs[i] = NULL;
         g_avail_slabs[i] = NULL;
     }
@@ -439,20 +472,20 @@ static void cache_unlock(vel_tls_cache* t) {
 
 static void lock_all_classes(void) {
     for (size_t i = 0; i < VEL_NUM_CLASSES; ++i) {
-        pthread_mutex_lock(&g_locks[i].mutex);
+        class_lock(i);
     }
 }
 
 static void unlock_all_classes(void) {
     for (size_t i = VEL_NUM_CLASSES; i > 0; --i) {
-        pthread_mutex_unlock(&g_locks[i - 1u].mutex);
+        class_unlock(i - 1u);
     }
 }
 
 /* Lock order: class locks (ascending) -> registry -> per-thread cache locks.
- * Normal allocation/free paths take one cache lock (TLS hit/fill) or one
- * class lock plus the calling thread's cache lock (batch flush/refill), never
- * the registry lock. */
+ * Normal allocation/free paths take one cache lock (TLS hit/fill), one
+ * class lock (miss/same-thread overflow), or class -> cache lock for flush
+ * and remote-overflow batching; they never take the registry lock. */
 static void lock_registry_and_caches(void) {
     pthread_mutex_lock(&g_registry_lock);
     for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
@@ -558,8 +591,10 @@ static void* tls_pop_block(size_t ci, size_t requested) {
         return NULL;
     }
     vel_hdr* hdr = (vel_hdr*)t->entries[ci][--t->count[ci]];
-    /* class_idx/flags/raw/span are immutable for small blocks; only publish
-     * requested size and ACTIVE state. */
+    /* class_idx/flags/raw are immutable for small blocks; publish the
+     * allocating-cache token, requested size and ACTIVE state. The token is
+     * a batching hint used when this block is later freed remotely. */
+    hdr->span_or_align = (uint64_t)(uintptr_t)t;
     atomic_store_explicit(&hdr->requested, (uint64_t)requested,
                           memory_order_relaxed);
     atomic_store_explicit(&hdr->magic, VEL_MAGIC_ACTIVE,
@@ -573,7 +608,7 @@ static void* tls_pop_block(size_t ci, size_t requested) {
  * either held). */
 static uint64_t flush_cache_class(vel_tls_cache* t, size_t ci) {
     uint64_t moved = 0;
-    pthread_mutex_lock(&g_locks[ci].mutex);
+    class_lock(ci);
     cache_lock(t);
     while (t->count[ci] > 0u) {
         vel_hdr* hdr = (vel_hdr*)t->entries[ci][--t->count[ci]];
@@ -581,7 +616,7 @@ static uint64_t flush_cache_class(vel_tls_cache* t, size_t ci) {
         ++moved;
     }
     cache_unlock(t);
-    pthread_mutex_unlock(&g_locks[ci].mutex);
+    class_unlock(ci);
     return moved;
 }
 
@@ -600,6 +635,30 @@ static int tls_push_block(size_t ci, vel_hdr* hdr) {
     t->entries[ci][t->count[ci]++] = hdr;
     cache_unlock(t);
     return 1;
+}
+
+/* Remote-free overflow batching: when a full cache overflows on a block that
+ * was allocated by another thread, flush the whole class cache (<= 16 blocks)
+ * to the global slab free lists under one class-lock acquisition and retain
+ * the new freed block as the first cache entry. The cache cap of 16 is never
+ * exceeded and every block remains owned (outstanding) until pushed global.
+ * Same-thread overflow keeps the one-block global push path, preserving the
+ * existing cache-cap-16 ownership/flush behavior encoded by the tests. */
+static void tls_overflow_remote(size_t ci, vel_hdr* hdr) {
+    vel_tls_cache* t = &g_tls;
+    class_lock(ci);
+    cache_lock(t);
+    while (t->count[ci] > 0u) {
+        vel_hdr* cached =
+            (vel_hdr*)t->entries[ci][--t->count[ci]];
+        slab_push_global_locked(ci, cached);
+    }
+    atomic_store_explicit(&hdr->magic, VEL_MAGIC_FREED,
+                          memory_order_release);
+    atomic_store_explicit(&hdr->requested, 0u, memory_order_relaxed);
+    t->entries[ci][t->count[ci]++] = hdr;
+    cache_unlock(t);
+    class_unlock(ci);
 }
 
 static void tls_destructor(void* arg) {
@@ -734,7 +793,7 @@ static void* alloc_small_block(size_t ci, size_t requested) {
     void* block = tls_pop_block(ci, requested);
     if (block) return block;
 
-    pthread_mutex_lock(&g_locks[ci].mutex);
+    class_lock(ci);
     vel_slab* slab = g_avail_slabs[ci];
     if (slab) {
         void* b = slab->free_list;
@@ -742,35 +801,37 @@ static void* alloc_small_block(size_t ci, size_t requested) {
         slab->free_blocks--;
         if (!slab->free_list) slab_remove_avail_locked(ci, slab);
         vel_hdr* hdr = (vel_hdr*)b;
+        hdr->span_or_align = (uint64_t)(uintptr_t)&g_tls;
         atomic_store_explicit(&hdr->requested, (uint64_t)requested,
                               memory_order_relaxed);
         atomic_store_explicit(&hdr->magic, VEL_MAGIC_ACTIVE,
                               memory_order_release);
         slab->outstanding++;
-        pthread_mutex_unlock(&g_locks[ci].mutex);
+        class_unlock(ci);
         return b;
     }
-    pthread_mutex_unlock(&g_locks[ci].mutex);
+    class_unlock(ci);
 
     slab = create_slab(ci);
     if (!slab) {
         errno = ENOMEM;
         return NULL;
     }
-    pthread_mutex_lock(&g_locks[ci].mutex);
+    class_lock(ci);
     slab_add_all_locked(ci, slab);
     note_slab_mapped_locked(slab);
     void* b = slab->free_list;
     slab->free_list = *(void**)((char*)b + VEL_HDR_SIZE);
     slab->free_blocks--;
     vel_hdr* hdr = (vel_hdr*)b;
+    hdr->span_or_align = (uint64_t)(uintptr_t)&g_tls;
     atomic_store_explicit(&hdr->requested, (uint64_t)requested,
                           memory_order_relaxed);
     atomic_store_explicit(&hdr->magic, VEL_MAGIC_ACTIVE,
                           memory_order_release);
     slab->outstanding++;
     if (slab->free_list) slab_add_avail_locked(ci, slab);
-    pthread_mutex_unlock(&g_locks[ci].mutex);
+    class_unlock(ci);
     return b;
 }
 
@@ -866,14 +927,19 @@ static void normal_free(void* ptr) {
         return;
     }
     if (tls_push_block(ci, hdr)) return;
+    if (g_tls.registered &&
+        hdr->span_or_align != (uint64_t)(uintptr_t)&g_tls) {
+        tls_overflow_remote(ci, hdr);
+        return;
+    }
 
-    pthread_mutex_lock(&g_locks[ci].mutex);
+    class_lock(ci);
     atomic_store_explicit(&hdr->magic, VEL_MAGIC_FREED,
                           memory_order_release);
     atomic_store_explicit(&hdr->requested, 0u, memory_order_relaxed);
     hdr->span_or_align = 0;
     slab_push_global_locked(ci, hdr);
-    pthread_mutex_unlock(&g_locks[ci].mutex);
+    class_unlock(ci);
 }
 
 static void* aligned_alloc_internal(size_t alignment, size_t size,

@@ -17,7 +17,7 @@
  *                               (default 1,2,4,8; each 1..32, max 8 entries)
  *   --probe                     tiny load/use probe used by isolated parent
  *                               orchestration; prints JSON when --json
- *   --json                      machine-readable (schema_version 4) output
+ *   --json                      machine-readable (schema_version 5) output
  *
  * Workloads are deterministic (fixed seeds and schedule) so runs and
  * allocators see the same sizes/sequence. Latency samples include the
@@ -29,8 +29,13 @@
  * specific snapshot reclamation metrics are captured before, at peak, and
  * after freeing with a thread-cache flush. The scaling phase reports both
  * scaling_vs_1_thread and per-thread scaling_efficiency; the contention phase
- * runs deterministic hot_small_class and cross_thread_free (SPSC ring handoff)
- * workloads at each requested thread count. Prefer separate processes per
+ * runs deterministic contention workloads at each requested thread count:
+ * hot_small_class (single hot 64 B class), cross_thread_free (legacy 64-slot
+ * SPSC ring, one block per handoff), hot_small_classes (rotating 16..128 B
+ * classes), batched_handoff (batched random-size SPSC ring handoff),
+ * remote_free_exchange (bulk alloc/remote-free rounds across threads) and
+ * thread_churn (repeated create/join waves exiting with populated caches).
+ * Prefer separate processes per
  * allocator for isolated comparison (comma-separated mode shares one process
  * and therefore prior retained heap state). VmHWM peak_rss_kb fields are
  * process-lifetime high-water marks; rss_at_peak/after_free are per-run RSS.
@@ -66,7 +71,7 @@
 #define BENCH_MAX_RUNS 20
 #define BENCH_MAX_ALLOCATORS 8
 #define BENCH_WORKLOAD_VERSION 1u
-#define BENCH_SCHEMA_VERSION 4u
+#define BENCH_SCHEMA_VERSION 5u
 #define BENCH_MAX_LIVE 512
 #define BENCH_SIZE_MIN 16u
 #define BENCH_SIZE_SPAN 4081u /* sizes 16..4096 inclusive */
@@ -77,7 +82,11 @@
 #define BENCH_MAX_THREAD_MODES 8
 #define BENCH_MAX_THREADS 32
 #define BENCH_CONTENTION_RING_CAP 64u
-#define BENCH_CONTENTION_WORKLOADS 2u
+#define BENCH_CONTENTION_WORKLOADS 6u
+#define BENCH_HANDOFF_BATCH 32u
+#define BENCH_EXCHANGE_BATCH 256u
+#define BENCH_CHURN_MAX_CHUNK 8192L
+#define BENCH_CHURN_MIN_WAVES 8u
 
 typedef struct alloc_ops {
     const char* name;
@@ -1128,12 +1137,24 @@ typedef struct contention_worker_arg {
     uint64_t seed;
     int id;
     int threads;
-    int mode; /* 0: hot_small_class, 1: cross_thread_free */
+    int mode; /* 0: hot_small_class, 1: cross_thread_free,
+                 2: hot_small_classes, 3: batched_handoff */
     contention_ring* rings;
     scaling_gate* gate;
     uint64_t calls;
     int ok;
 } contention_worker_arg;
+
+static int contention_wait_gate(scaling_gate* gate) {
+    if (!gate) return 1;
+    pthread_mutex_lock(&gate->mu);
+    while (!gate->start) {
+        pthread_cond_wait(&gate->cv, &gate->mu);
+    }
+    int go = (gate->start == 1);
+    pthread_mutex_unlock(&gate->mu);
+    return go;
+}
 
 static void contention_consume_one(contention_worker_arg* w,
                                    contention_ring* in, uint64_t* consumed) {
@@ -1157,13 +1178,7 @@ static void* contention_worker(void* arg) {
     contention_worker_arg* w = (contention_worker_arg*)arg;
     w->ok = 1;
     w->calls = 0u;
-    if (w->gate) {
-        pthread_mutex_lock(&w->gate->mu);
-        while (!w->gate->start) {
-            pthread_cond_wait(&w->gate->cv, &w->gate->mu);
-        }
-        pthread_mutex_unlock(&w->gate->mu);
-    }
+    if (!contention_wait_gate(w->gate)) return NULL;
     uint64_t state = w->seed;
     if (w->mode == 0) {
         for (long i = 0; i < w->operations; ++i) {
@@ -1184,10 +1199,100 @@ static void* contention_worker(void* arg) {
         }
         return NULL;
     }
+    if (w->mode == 2) {
+        for (long i = 0; i < w->operations; ++i) {
+            uint64_t r = next_rand(&state);
+            size_t size = 16u * (size_t)((r & 7u) + 1u);
+            unsigned char* p = (unsigned char*)w->ops->malloc_fn(size);
+            if (!p) {
+                w->ok = 0;
+                break;
+            }
+            p[0] = (unsigned char)((r >> 8) & 0xFFu);
+            p[size - 1u] = (unsigned char)((r >> 16) & 0xFFu);
+            if (p[0] != (unsigned char)((r >> 8) & 0xFFu) ||
+                p[size - 1u] != (unsigned char)((r >> 16) & 0xFFu)) {
+                w->ok = 0;
+            }
+            w->ops->free_fn(p);
+            w->calls += 2u;
+        }
+        return NULL;
+    }
 
     int nt = w->threads > 0 ? w->threads : 1;
     contention_ring* out = &w->rings[(w->id + 1) % nt];
     contention_ring* in = &w->rings[w->id];
+    if (w->mode == 3) {
+        long produced = 0;
+        long consumed = 0;
+        const uint64_t batch = BENCH_HANDOFF_BATCH;
+        while (produced < w->operations || consumed < w->operations) {
+            int progress = 0;
+            uint64_t head =
+                atomic_load_explicit(&out->head, memory_order_relaxed);
+            uint64_t tail =
+                atomic_load_explicit(&out->tail, memory_order_acquire);
+            uint64_t space = (uint64_t)BENCH_CONTENTION_RING_CAP -
+                             (head - tail);
+            if (produced < w->operations && space > 0u) {
+                uint64_t k = space < batch ? space : batch;
+                long need = w->operations - produced;
+                if ((long)k > need) k = (uint64_t)need;
+                for (uint64_t j = 0; j < k; ++j) {
+                    uint64_t r = next_rand(&state);
+                    size_t size = 16u + (size_t)(r % 497u);
+                    unsigned char* p =
+                        (unsigned char*)w->ops->malloc_fn(size);
+                    if (p) {
+                        p[0] = 0xC3;
+                        p[size - 1u] = 0x3C;
+                    } else {
+                        w->ok = 0;
+                    }
+                    uint64_t idx = (head + j) &
+                                   (uint64_t)(BENCH_CONTENTION_RING_CAP - 1u);
+                    out->slots[idx].ptr = p;
+                    out->slots[idx].size = size;
+                    ++w->calls;
+                }
+                atomic_store_explicit(&out->head, head + k,
+                                      memory_order_release);
+                produced += (long)k;
+                progress = 1;
+            }
+            uint64_t in_head =
+                atomic_load_explicit(&in->head, memory_order_acquire);
+            uint64_t in_tail =
+                atomic_load_explicit(&in->tail, memory_order_relaxed);
+            uint64_t avail = in_head - in_tail;
+            if (consumed < w->operations && avail > 0u) {
+                uint64_t k = avail < batch ? avail : batch;
+                long need = w->operations - consumed;
+                if ((long)k > need) k = (uint64_t)need;
+                for (uint64_t j = 0; j < k; ++j) {
+                    uint64_t idx = (in_tail + j) &
+                                   (uint64_t)(BENCH_CONTENTION_RING_CAP - 1u);
+                    struct block b = in->slots[idx];
+                    if (b.ptr) {
+                        unsigned char* p = (unsigned char*)b.ptr;
+                        if (p[0] != 0xC3 || p[b.size - 1u] != 0x3C) {
+                            w->ok = 0;
+                        }
+                        w->ops->free_fn(b.ptr);
+                        ++w->calls;
+                    }
+                }
+                atomic_store_explicit(&in->tail, in_tail + k,
+                                      memory_order_release);
+                consumed += (long)k;
+                progress = 1;
+            }
+            if (!progress) sched_yield();
+        }
+        return NULL;
+    }
+
     long produced = 0;
     uint64_t consumed = 0u;
     while (produced < w->operations) {
@@ -1238,102 +1343,399 @@ static void* contention_worker(void* arg) {
     return NULL;
 }
 
+typedef struct exchange_worker_arg {
+    const alloc_ops* ops;
+    long operations;
+    uint64_t seed;
+    int id;
+    int threads;
+    struct block* blocks; /* threads * BENCH_EXCHANGE_BATCH */
+    pthread_barrier_t* barrier;
+    scaling_gate* gate;
+    uint64_t calls;
+    int ok;
+} exchange_worker_arg;
+
+static void* exchange_worker(void* arg) {
+    exchange_worker_arg* w = (exchange_worker_arg*)arg;
+    w->ok = 1;
+    w->calls = 0u;
+    if (!contention_wait_gate(w->gate)) return NULL;
+    uint64_t state = w->seed;
+    const size_t cap = (size_t)BENCH_EXCHANGE_BATCH;
+    struct block* mine = &w->blocks[(size_t)w->id * cap];
+    struct block* next =
+        &w->blocks[(size_t)((w->id + 1) % w->threads) * cap];
+    long remaining = w->operations;
+    while (remaining > 0) {
+        long k = remaining < (long)cap ? remaining : (long)cap;
+        for (long i = 0; i < k; ++i) {
+            uint64_t r = next_rand(&state);
+            size_t size = 16u + (size_t)(r % 497u);
+            unsigned char* p = (unsigned char*)w->ops->malloc_fn(size);
+            if (p) {
+                p[0] = 0xC3;
+                p[size - 1u] = 0x3C;
+            } else {
+                w->ok = 0;
+            }
+            mine[i].ptr = p;
+            mine[i].size = size;
+            ++w->calls;
+        }
+        pthread_barrier_wait(w->barrier);
+        for (long i = 0; i < k; ++i) {
+            struct block b = next[i];
+            if (b.ptr) {
+                unsigned char* p = (unsigned char*)b.ptr;
+                if (p[0] != 0xC3 || p[b.size - 1u] != 0x3C) w->ok = 0;
+                w->ops->free_fn(b.ptr);
+                ++w->calls;
+            }
+            next[i].ptr = NULL;
+        }
+        remaining -= k;
+        pthread_barrier_wait(w->barrier);
+    }
+    return NULL;
+}
+
+typedef struct churn_wave_arg {
+    const alloc_ops* ops;
+    long chunk;
+    long capacity;
+    uint64_t seed;
+    int id;
+    int threads;
+    struct block* blocks; /* threads * capacity */
+    pthread_barrier_t* barrier;
+    scaling_gate* gate;
+    uint64_t calls;
+    int ok;
+} churn_wave_arg;
+
+static void* churn_wave_worker(void* arg) {
+    churn_wave_arg* w = (churn_wave_arg*)arg;
+    w->ok = 1;
+    w->calls = 0u;
+    if (!contention_wait_gate(w->gate)) return NULL;
+    uint64_t state = w->seed;
+    struct block* mine =
+        &w->blocks[(size_t)w->id * (size_t)w->capacity];
+    struct block* next =
+        &w->blocks[(size_t)((w->id + 1) % w->threads) * (size_t)w->capacity];
+    for (long i = 0; i < w->chunk; ++i) {
+        uint64_t r = next_rand(&state);
+        size_t size = 16u + (size_t)(r % 497u);
+        unsigned char* p = (unsigned char*)w->ops->malloc_fn(size);
+        if (p) {
+            p[0] = 0xC3;
+            p[size - 1u] = 0x3C;
+        } else {
+            w->ok = 0;
+        }
+        mine[i].ptr = p;
+        mine[i].size = size;
+        ++w->calls;
+    }
+    pthread_barrier_wait(w->barrier);
+    for (long i = 0; i < w->chunk; ++i) {
+        struct block b = next[i];
+        if (b.ptr) {
+            unsigned char* p = (unsigned char*)b.ptr;
+            if (p[0] != 0xC3 || p[b.size - 1u] != 0x3C) w->ok = 0;
+            w->ops->free_fn(b.ptr);
+            ++w->calls;
+        }
+        next[i].ptr = NULL;
+    }
+    /* Exit with populated TLS caches; pthread_join waits for teardown. */
+    return NULL;
+}
+
+static int run_thread_churn_case(const loaded_alloc* alloc, long operations,
+                                 int nt, unsigned mode, uint64_t* calls_out,
+                                 uint64_t* elapsed_ns_out, int* all_ok_out) {
+    long waves = (operations + BENCH_CHURN_MAX_CHUNK - 1) /
+                 BENCH_CHURN_MAX_CHUNK;
+    if (waves < (long)BENCH_CHURN_MIN_WAVES) {
+        waves = (long)BENCH_CHURN_MIN_WAVES;
+    }
+    long base_chunk = operations / waves;
+    long rem = operations % waves;
+    long max_chunk = base_chunk + (rem > 0 ? 1 : 0);
+    if (max_chunk < 1) max_chunk = 1;
+    struct block* blocks =
+        (struct block*)calloc((size_t)nt * (size_t)max_chunk,
+                              sizeof(struct block));
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    churn_wave_arg* args =
+        (churn_wave_arg*)calloc((size_t)nt, sizeof(churn_wave_arg));
+    if (!blocks || !tids || !args) {
+        free(blocks);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory for contention phase\n");
+        return 0;
+    }
+    scaling_gate gate;
+    int gate_ok = pthread_mutex_init(&gate.mu, NULL) == 0;
+    if (gate_ok) {
+        gate_ok = pthread_cond_init(&gate.cv, NULL) == 0;
+        if (!gate_ok) pthread_mutex_destroy(&gate.mu);
+    }
+    gate.start = 0;
+    pthread_barrier_t barrier;
+    if (!gate_ok || pthread_barrier_init(&barrier, NULL, (unsigned)nt) != 0) {
+        if (gate_ok) {
+            pthread_cond_destroy(&gate.cv);
+            pthread_mutex_destroy(&gate.mu);
+        }
+        free(blocks);
+        free(tids);
+        free(args);
+        fprintf(stderr, "contention phase sync init failed\n");
+        return 0;
+    }
+    uint64_t calls = 0u;
+    int all_ok = 1;
+    int failed = 0;
+    uint64_t t0 = now_ns();
+    for (long wave = 0; wave < waves; ++wave) {
+        long chunk = base_chunk + (wave < rem ? 1 : 0);
+        pthread_mutex_lock(&gate.mu);
+        gate.start = 0;
+        pthread_mutex_unlock(&gate.mu);
+        for (int t = 0; t < nt; ++t) {
+            args[t].ops = &alloc->ops;
+            args[t].chunk = chunk;
+            args[t].capacity = max_chunk;
+            uint64_t seed =
+                BENCH_WORKLOAD_SEED ^
+                (0xd1b54a32d192ed03ULL * (uint64_t)(t + 1)) ^
+                ((uint64_t)mode << 32) ^
+                (0x9e3779b97f4a7c15ULL * (uint64_t)(wave + 1));
+            if (seed == 0u) seed = 1u;
+            args[t].seed = seed;
+            args[t].id = t;
+            args[t].threads = nt;
+            args[t].blocks = blocks;
+            args[t].barrier = &barrier;
+            args[t].gate = &gate;
+            args[t].calls = 0u;
+            args[t].ok = 1;
+        }
+        int created = 0;
+        int create_failed = 0;
+        for (int t = 0; t < nt; ++t) {
+            if (pthread_create(&tids[t], NULL, churn_wave_worker,
+                               &args[t]) != 0) {
+                create_failed = 1;
+                break;
+            }
+            ++created;
+        }
+        pthread_mutex_lock(&gate.mu);
+        gate.start = create_failed ? 2 : 1;
+        pthread_cond_broadcast(&gate.cv);
+        pthread_mutex_unlock(&gate.mu);
+        for (int t = 0; t < created; ++t) (void)pthread_join(tids[t], NULL);
+        if (create_failed) {
+            failed = 1;
+            break;
+        }
+        for (int t = 0; t < nt; ++t) {
+            calls += args[t].calls;
+            if (!args[t].ok) all_ok = 0;
+        }
+    }
+    uint64_t t1 = now_ns();
+    pthread_barrier_destroy(&barrier);
+    pthread_cond_destroy(&gate.cv);
+    pthread_mutex_destroy(&gate.mu);
+    free(blocks);
+    free(tids);
+    free(args);
+    if (failed) {
+        fprintf(stderr, "contention phase thread creation failed\n");
+        return 0;
+    }
+    *calls_out = calls;
+    *elapsed_ns_out = t1 - t0;
+    *all_ok_out = all_ok;
+    return 1;
+}
+
 static int execute_contention(const loaded_alloc* alloc, long operations,
                               const int* thread_counts, int thread_count,
                               result_set* rs) {
     static const char* const names[BENCH_CONTENTION_WORKLOADS] = {
-        "hot_small_class", "cross_thread_free"};
+        "hot_small_class", "cross_thread_free", "hot_small_classes",
+        "batched_handoff", "remote_free_exchange", "thread_churn"};
     for (unsigned mode = 0; mode < BENCH_CONTENTION_WORKLOADS; ++mode) {
         for (int m = 0; m < thread_count; ++m) {
             int nt = thread_counts[m];
             if (nt < 1) nt = 1;
             if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
-            pthread_t* tids =
-                (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
-            contention_worker_arg* args =
-                (contention_worker_arg*)calloc(
-                    (size_t)nt, sizeof(contention_worker_arg));
-            contention_ring* rings =
-                (contention_ring*)calloc((size_t)nt,
-                                         sizeof(contention_ring));
-            if (!tids || !args || !rings) {
-                free(tids);
-                free(args);
-                free(rings);
-                fprintf(stderr, "out of memory for contention phase\n");
-                return 0;
-            }
-            scaling_gate gate;
-            int gate_ok = pthread_mutex_init(&gate.mu, NULL) == 0;
-            if (gate_ok) {
-                gate_ok = pthread_cond_init(&gate.cv, NULL) == 0;
-                if (!gate_ok) pthread_mutex_destroy(&gate.mu);
-            }
-            gate.start = 0;
-            if (!gate_ok) {
-                free(tids);
-                free(args);
-                free(rings);
-                fprintf(stderr, "contention phase sync init failed\n");
-                return 0;
-            }
-            for (int t = 0; t < nt; ++t) {
-                args[t].ops = &alloc->ops;
-                args[t].operations = operations;
-                uint64_t seed = BENCH_WORKLOAD_SEED ^
-                                (0xd1b54a32d192ed03ULL *
-                                 (uint64_t)(t + 1)) ^
-                                ((uint64_t)mode << 32);
-                if (seed == 0u) seed = 1u;
-                args[t].seed = seed;
-                args[t].id = t;
-                args[t].threads = nt;
-                args[t].mode = (int)mode;
-                args[t].rings = rings;
-                args[t].gate = &gate;
-            }
-            int created = 0;
-            int create_failed = 0;
-            for (int t = 0; t < nt; ++t) {
-                if (pthread_create(&tids[t], NULL, contention_worker,
-                                   &args[t]) != 0) {
-                    create_failed = 1;
-                    break;
-                }
-                ++created;
-            }
-            uint64_t t0 = now_ns();
-            pthread_mutex_lock(&gate.mu);
-            gate.start = 1;
-            pthread_cond_broadcast(&gate.cv);
-            pthread_mutex_unlock(&gate.mu);
-            for (int t = 0; t < created; ++t) {
-                (void)pthread_join(tids[t], NULL);
-            }
-            uint64_t t1 = now_ns();
-            pthread_cond_destroy(&gate.cv);
-            pthread_mutex_destroy(&gate.mu);
-            if (create_failed) {
-                free(tids);
-                free(args);
-                free(rings);
-                fprintf(stderr, "contention phase thread creation failed\n");
-                return 0;
-            }
             uint64_t calls = 0u;
             int all_ok = 1;
-            for (int t = 0; t < nt; ++t) {
-                calls += args[t].calls;
-                if (!args[t].ok) all_ok = 0;
-            }
-            free(tids);
-            free(args);
-            free(rings);
-            if (!all_ok) {
-                fprintf(stderr,
-                        "contention phase workload failed (%s)\n",
-                        names[mode]);
-                return 0;
+            uint64_t elapsed = 0u;
+            if (mode == 5u) {
+                if (!run_thread_churn_case(alloc, operations, nt, mode,
+                                           &calls, &elapsed, &all_ok)) {
+                    return 0;
+                }
+                if (!all_ok) {
+                    fprintf(stderr,
+                            "contention phase workload failed (%s)\n",
+                            names[mode]);
+                    return 0;
+                }
+            } else {
+                pthread_t* tids =
+                    (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+                contention_worker_arg* args =
+                    (contention_worker_arg*)calloc(
+                        (size_t)nt, sizeof(contention_worker_arg));
+                contention_ring* rings =
+                    (contention_ring*)calloc((size_t)nt,
+                                             sizeof(contention_ring));
+                exchange_worker_arg* ex_args = NULL;
+                struct block* exchange_blocks = NULL;
+                pthread_barrier_t exchange_barrier;
+                int exchange_barrier_ok = 0;
+                if (mode == 4u) {
+                    ex_args = (exchange_worker_arg*)calloc(
+                        (size_t)nt, sizeof(exchange_worker_arg));
+                    exchange_blocks = (struct block*)calloc(
+                        (size_t)nt * (size_t)BENCH_EXCHANGE_BATCH,
+                        sizeof(struct block));
+                }
+                if (!tids || !args || !rings ||
+                    (mode == 4u && (!ex_args || !exchange_blocks))) {
+                    free(tids);
+                    free(args);
+                    free(rings);
+                    free(ex_args);
+                    free(exchange_blocks);
+                    fprintf(stderr, "out of memory for contention phase\n");
+                    return 0;
+                }
+                scaling_gate gate;
+                int gate_ok = pthread_mutex_init(&gate.mu, NULL) == 0;
+                if (gate_ok) {
+                    gate_ok = pthread_cond_init(&gate.cv, NULL) == 0;
+                    if (!gate_ok) pthread_mutex_destroy(&gate.mu);
+                }
+                gate.start = 0;
+                if (gate_ok && mode == 4u) {
+                    exchange_barrier_ok =
+                        pthread_barrier_init(&exchange_barrier, NULL,
+                                             (unsigned)nt) == 0;
+                }
+                if (!gate_ok || (mode == 4u && !exchange_barrier_ok)) {
+                    if (gate_ok) {
+                        pthread_cond_destroy(&gate.cv);
+                        pthread_mutex_destroy(&gate.mu);
+                    }
+                    free(tids);
+                    free(args);
+                    free(rings);
+                    free(ex_args);
+                    free(exchange_blocks);
+                    fprintf(stderr, "contention phase sync init failed\n");
+                    return 0;
+                }
+                for (int t = 0; t < nt; ++t) {
+                    uint64_t seed = BENCH_WORKLOAD_SEED ^
+                                    (0xd1b54a32d192ed03ULL *
+                                     (uint64_t)(t + 1)) ^
+                                    ((uint64_t)mode << 32);
+                    if (seed == 0u) seed = 1u;
+                    if (mode == 4u) {
+                        ex_args[t].ops = &alloc->ops;
+                        ex_args[t].operations = operations;
+                        ex_args[t].seed = seed;
+                        ex_args[t].id = t;
+                        ex_args[t].threads = nt;
+                        ex_args[t].blocks = exchange_blocks;
+                        ex_args[t].barrier = &exchange_barrier;
+                        ex_args[t].gate = &gate;
+                        ex_args[t].calls = 0u;
+                        ex_args[t].ok = 1;
+                    } else {
+                        args[t].ops = &alloc->ops;
+                        args[t].operations = operations;
+                        args[t].seed = seed;
+                        args[t].id = t;
+                        args[t].threads = nt;
+                        args[t].mode = (int)mode;
+                        args[t].rings = rings;
+                        args[t].gate = &gate;
+                        args[t].calls = 0u;
+                        args[t].ok = 1;
+                    }
+                }
+                int created = 0;
+                int create_failed = 0;
+                for (int t = 0; t < nt; ++t) {
+                    if (pthread_create(
+                            &tids[t], NULL,
+                            mode == 4u ? exchange_worker
+                                       : contention_worker,
+                            mode == 4u ? (void*)&ex_args[t]
+                                       : (void*)&args[t]) != 0) {
+                        create_failed = 1;
+                        break;
+                    }
+                    ++created;
+                }
+                uint64_t t0 = now_ns();
+                pthread_mutex_lock(&gate.mu);
+                gate.start = create_failed ? 2 : 1;
+                pthread_cond_broadcast(&gate.cv);
+                pthread_mutex_unlock(&gate.mu);
+                for (int t = 0; t < created; ++t) {
+                    (void)pthread_join(tids[t], NULL);
+                }
+                elapsed = now_ns() - t0;
+                if (mode == 4u) {
+                    pthread_barrier_destroy(&exchange_barrier);
+                }
+                pthread_cond_destroy(&gate.cv);
+                pthread_mutex_destroy(&gate.mu);
+                if (create_failed) {
+                    free(tids);
+                    free(args);
+                    free(rings);
+                    free(ex_args);
+                    free(exchange_blocks);
+                    fprintf(stderr,
+                            "contention phase thread creation failed\n");
+                    return 0;
+                }
+                if (mode == 4u) {
+                    for (int t = 0; t < nt; ++t) {
+                        calls += ex_args[t].calls;
+                        if (!ex_args[t].ok) all_ok = 0;
+                    }
+                } else {
+                    for (int t = 0; t < nt; ++t) {
+                        calls += args[t].calls;
+                        if (!args[t].ok) all_ok = 0;
+                    }
+                }
+                free(tids);
+                free(args);
+                free(rings);
+                free(ex_args);
+                free(exchange_blocks);
+                if (!all_ok) {
+                    fprintf(stderr,
+                            "contention phase workload failed (%s)\n",
+                            names[mode]);
+                    return 0;
+                }
             }
             contention_summary* c = &rs->contention[mode][m];
             memset(c, 0, sizeof(*c));
@@ -1342,8 +1744,8 @@ static int execute_contention(const loaded_alloc* alloc, long operations,
                            names[mode]);
             c->operations_per_thread = operations;
             c->total_allocator_calls = calls;
-            c->elapsed_ns = t1 - t0;
-            double elapsed_s = (double)(t1 - t0) / 1000000000.0;
+            c->elapsed_ns = elapsed;
+            double elapsed_s = (double)elapsed / 1000000000.0;
             double logical_ops = (double)operations * (double)nt;
             c->logical_ops_per_sec =
                 elapsed_s > 0.0 ? logical_ops / elapsed_s : 0.0;

@@ -56,19 +56,31 @@
   verification do not safely validate arbitrary/unmapped pointers, and verification does not
   detect memory corruption outside allocator metadata. Very large slab counts make snapshot/
   verify O(total blocks) and they should be treated as diagnostic tools, not hot-path calls.
-- Per-thread caches use a spin lock and per-slab/free-list state uses one padded mutex per
-  size class; this adds cost relative to a lock-free TLS fast path, and raw latency/throughput
-  remains slower than optimized production allocators (jemalloc/tcmalloc-minimal) on the host.
-  Phase 17 removed shared per-op statistics atomics, made `ensure_ready()`/class mapping fast
-  and kept immutable headers untouched; single-thread throughput improved from 14.57M to
-  27.08M logical ops/s and 8T scaling from 0.78x to 3.02x (inv 1), with contention and
-  repeatability results in `BENCHMARK_RESULTS.md`. Per-thread stats are folded on
-  snapshot/stats/reset/thread exit and live gauges remain momentarily approximate under
-  concurrent mutation. No claim of allocator superiority or game performance is made.
-- Cross-thread-free contention remains weak (schema v4 `cross_thread_free` stayed below 1T
-  at 8T); hot small-class contention scales sublinearly due to shared size-class/cache
-  ownership. Benchmark contention results include harness ring atomics and `sched_yield`
-  waits.
+- Per-thread caches use a spin lock and per-slab/free-list state uses one 64-byte-padded
+  atomic spinlock per size class; this adds cost relative to a lock-free TLS fast path, and
+  raw latency/throughput remains slower than optimized production allocators
+  (jemalloc/tcmalloc-minimal) on the host. Phase 17 removed shared per-op statistics atomics,
+  made `ensure_ready()`/class mapping fast and kept immutable headers untouched; single-thread
+  throughput improved from 14.57M to 27.08M logical ops/s and 8T scaling from 0.78x to 3.02x
+  (inv 1), with contention and repeatability results in `BENCHMARK_RESULTS.md`. Phase 18 adds
+  remote-free overflow batching (TLS-cache token hint; compared only, never dereferenced) and
+  64-byte-padded class spinlocks while preserving cap-16/ownership semantics and ABI v2.
+  Isolated producer/consumer probes measure up to ~3.6x faster under `perf stat`, and the
+  schema-v5 `remote_free_exchange` and `thread_churn` medians improved ~12–30% and ~37–44%
+  respectively across profiles A/B; standard single-thread throughput shows a small ~1.4%
+  token-maintenance cost, and raw production allocator comparisons still favor
+  jemalloc/tcmalloc-minimal. Per-thread stats are folded on snapshot/stats/reset/thread exit
+  and live gauges remain momentarily approximate under concurrent mutation. No claim of
+  allocator superiority or game performance is made.
+- Cross-thread contention remains weaker than production allocators in absolute terms.
+  Legacy `cross_thread_free` stayed below 1T at 8T for Velocity and most competitors because
+  the 64-slot SPSC ring/yield handoff dominates; `hot_small_class`/`hot_small_classes` scale
+  sublinearly due to shared size-class/cache ownership; several contention phases are short
+  and noisy. Phase 18 improves remote-free-heavy bulk exchange and thread churn, but does not
+  claim gains for ring-dominated workloads. Benchmark contention results include harness ring
+  atomics, barriers and `sched_yield` waits. Partial-slab `madvise` decommit remains
+  unimplemented (unsafe with embedded metadata, inline free-list links, page-straddling
+  blocks and readable TLS-cached headers); only fully idle slabs are `munmap`-reclaimed.
 - `velocity_alloc_usable_size()` returns requested bytes for over-aligned allocations (and
   reports raw backing in snapshot usable bytes); `realloc` preserves alignment when grown.
 - Double-free/invalid-free detection relies on header magic; it is not a substitute for
@@ -91,8 +103,13 @@
 - Isolated `memory-eval` benchmarks are synthetic single-host microbenchmarks with timer
   overhead and ambient load; Phase 17 velocity scaling is 2.35–2.70x at 4T and 2.83–3.02x at
   8T across two invocations, but raw latency/throughput still trails jemalloc/tcmalloc-minimal
-  and cross-thread-free contention remains weak. The 16-thread point is oversubscribed on
-  this 4C/8T host and noisy. No game/application performance claim is made.
+  and cross-thread contention remains behind production allocators in absolute terms. Phase
+  18 profile A/B results (schema v5) improve `remote_free_exchange` and `thread_churn` but
+  profile B is still a non-isolated desktop and several contention workloads are harness/
+  scheduler dominated; mimalloc is unavailable on the host, `/proc/pressure/*` is absent,
+  and `perf record` sampling is blocked by `perf_event_paranoid=2` (`perf stat` works).
+  The 16-thread point is oversubscribed on this 4C/8T host and noisy. No
+  game/application performance claim is made.
 - Allocator TSan coverage is limited to `alloc_unit` + `alloc_bench_smoke` under the
   `VELOCITY_ENABLE_TSAN=ON` Clang build (and the CI `allocator-tsan` job); other tests are
   not run under TSan. The opt-in shim CI job runs the 37-test shim build; the shim remains

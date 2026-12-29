@@ -23,7 +23,7 @@ grep -q '"process_allocator_replaced": false' "$OUT/status.out"
 grep -q '"ok": true' "$OUT/run.out"
 grep -q '"allocator": "velocity"' "$OUT/run.out"
 grep -q '"verify_ok": true' "$OUT/run.out"
-grep -q '"schema_version": 4' "$OUT/run.out"
+grep -q '"schema_version": 5' "$OUT/run.out"
 grep -q '"scaling"' "$OUT/run.out"
 grep -q '"contention"' "$OUT/run.out"
 

@@ -1309,6 +1309,397 @@ static void test_phase17_long_stress(void) {
     verify_ok();
 }
 
+/* ---------- Phase 18 remote-free concurrency and lifecycle tests ---------- */
+
+struct phase18_block {
+    void* ptr;
+    size_t size;
+};
+
+struct remote_free_batch_arg {
+    struct phase18_block* blocks;
+    size_t count;
+    size_t begin;
+    size_t end;
+    int flush_periodically;
+    int failures;
+};
+
+static void* remote_free_batch_worker(void* arg) {
+    struct remote_free_batch_arg* a = (struct remote_free_batch_arg*)arg;
+    a->failures = 0;
+    size_t n = 0;
+    for (size_t i = a->begin; i < a->end; ++i) {
+        unsigned char* p = (unsigned char*)a->blocks[i].ptr;
+        if (!p) {
+            a->failures++;
+            continue;
+        }
+        if (p[0] != 0x5A || p[a->blocks[i].size - 1u] != 0xA5) {
+            a->failures++;
+        }
+        velocity_alloc_free(p);
+        ++n;
+        if (a->flush_periodically && (n % 64u) == 0u) {
+            (void)velocity_alloc_flush_thread_cache();
+        }
+    }
+    /* Exit without flushing: the TLS destructor must flush remaining remote
+       blocks cached by this thread. */
+    return NULL;
+}
+
+struct remote_producer_arg {
+    struct phase18_block* blocks;
+    size_t base;
+    size_t count;
+    uint64_t seed;
+    int failures;
+};
+
+static void* remote_producer_worker(void* arg) {
+    struct remote_producer_arg* a = (struct remote_producer_arg*)arg;
+    a->failures = 0;
+    uint64_t state = a->seed;
+    for (size_t i = 0; i < a->count; ++i) {
+        uint64_t r = next_rand(&state);
+        size_t size = 16u + (size_t)(r % 497u);
+        unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+        if (!p) {
+            a->blocks[a->base + i].ptr = NULL;
+            a->failures++;
+            continue;
+        }
+        p[0] = 0x5A;
+        p[size - 1u] = 0xA5;
+        a->blocks[a->base + i].ptr = p;
+        a->blocks[a->base + i].size = size;
+    }
+    return NULL;
+}
+
+static void test_phase18_a_alloc_b_free_and_many_alloc_one_free(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+    CHECK(base.slabs_current == 0u);
+
+    /* A allocates / B frees across every small size class plus a large span,
+       more blocks than the per-class cache cap to drive remote overflow. */
+    enum { PER_CLASS = 24, SMALL_CLASSES = 40, LARGE_COUNT = 4 };
+    enum { TOTAL = PER_CLASS * SMALL_CLASSES + LARGE_COUNT };
+    static size_t class_sizes[SMALL_CLASSES] = {
+        16,    32,    48,    64,    80,    96,    112,   128,
+        160,   192,   224,   256,   320,   384,   448,   512,
+        640,   768,   896,   1024,  1280,  1536,  1792,  2048,
+        2560,  3072,  3584,  4096,  5120,  6144,  7168,  8192,
+        10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
+    };
+    static struct phase18_block blocks[TOTAL];
+    size_t idx = 0;
+    for (size_t c = 0; c < SMALL_CLASSES; ++c) {
+        for (int j = 0; j < PER_CLASS; ++j) {
+            size_t size = class_sizes[c];
+            unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+            CHECK(p != NULL);
+            if (p) {
+                p[0] = 0x5A;
+                p[size - 1u] = 0xA5;
+            }
+            blocks[idx].ptr = p;
+            blocks[idx].size = size;
+            ++idx;
+        }
+    }
+    for (int j = 0; j < LARGE_COUNT; ++j) {
+        size_t size = 40000u + (size_t)j * 4096u;
+        unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+        CHECK(p != NULL);
+        if (p) {
+            p[0] = 0x5A;
+            p[size - 1u] = 0xA5;
+        }
+        blocks[idx].ptr = p;
+        blocks[idx].size = size;
+        ++idx;
+    }
+    verify_ok();
+
+    pthread_t free_threads[2];
+    struct remote_free_batch_arg fargs[2];
+    for (int t = 0; t < 2; ++t) {
+        fargs[t].blocks = blocks;
+        fargs[t].count = TOTAL;
+        fargs[t].begin = (size_t)t * (TOTAL / 2u);
+        fargs[t].end =
+            t == 1 ? TOTAL : (size_t)(t + 1) * (TOTAL / 2u);
+        fargs[t].flush_periodically = t == 1;
+        CHECK(pthread_create(&free_threads[t], NULL,
+                             remote_free_batch_worker, &fargs[t]) == 0);
+    }
+    for (int t = 0; t < 2; ++t) {
+        pthread_join(free_threads[t], NULL);
+        CHECK(fargs[t].failures == 0);
+    }
+    velocity_alloc_snapshot after_ab;
+    snapshot_ok(&after_ab);
+    CHECK(after_ab.live_allocations == 0u);
+    CHECK(after_ab.bytes_live == 0u);
+    CHECK(after_ab.cached_blocks == 0u);
+    CHECK(after_ab.slabs_current == 0u);
+    CHECK(after_ab.mapped_bytes_current == 0u);
+    CHECK(after_ab.slabs_reclaimed_total > base.slabs_reclaimed_total);
+    verify_ok();
+
+    /* Many producers allocate, one thread (main) frees everything. */
+    enum { PRODUCERS = 4, PER_PRODUCER = 320 };
+    static struct phase18_block many[PRODUCERS * PER_PRODUCER];
+    pthread_t producers[PRODUCERS];
+    struct remote_producer_arg pargs[PRODUCERS];
+    for (int t = 0; t < PRODUCERS; ++t) {
+        pargs[t].blocks = many;
+        pargs[t].base = (size_t)t * PER_PRODUCER;
+        pargs[t].count = PER_PRODUCER;
+        pargs[t].seed =
+            0x9e3779b97f4a7c15ULL * (uint64_t)(t + 1) + 0x1234u;
+        pargs[t].failures = 0;
+        CHECK(pthread_create(&producers[t], NULL, remote_producer_worker,
+                             &pargs[t]) == 0);
+    }
+    for (int t = 0; t < PRODUCERS; ++t) {
+        pthread_join(producers[t], NULL);
+        CHECK(pargs[t].failures == 0);
+    }
+    for (size_t i = 0; i < PRODUCERS * PER_PRODUCER; ++i) {
+        if (many[i].ptr) {
+            unsigned char* p = (unsigned char*)many[i].ptr;
+            CHECK(p[0] == 0x5A);
+            CHECK(p[many[i].size - 1u] == 0xA5);
+            velocity_alloc_free(p);
+        }
+    }
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot after_many;
+    snapshot_ok(&after_many);
+    CHECK(after_many.live_allocations == 0u);
+    CHECK(after_many.bytes_live == 0u);
+    CHECK(after_many.cached_blocks == 0u);
+    CHECK(after_many.slabs_current == 0u);
+    CHECK(after_many.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
+typedef struct mpmc_item {
+    void* ptr;
+    size_t size;
+} mpmc_item;
+
+typedef struct mpmc_queue {
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+    mpmc_item slots[128];
+    unsigned head;
+    unsigned tail;
+    unsigned count;
+    int producers_done;
+} mpmc_queue;
+
+struct mpmc_producer_arg {
+    mpmc_queue* q;
+    long count;
+    uint64_t seed;
+    int failures;
+};
+
+struct mpmc_consumer_arg {
+    mpmc_queue* q;
+    int failures;
+    long consumed;
+};
+
+static void* mpmc_producer(void* arg) {
+    struct mpmc_producer_arg* a = (struct mpmc_producer_arg*)arg;
+    a->failures = 0;
+    uint64_t state = a->seed;
+    for (long i = 0; i < a->count; ++i) {
+        uint64_t r = next_rand(&state);
+        size_t size = 16u + (size_t)(r % 497u);
+        unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+        if (!p) {
+            a->failures++;
+            continue;
+        }
+        p[0] = 0x3C;
+        p[size - 1u] = 0xC3;
+        pthread_mutex_lock(&a->q->mu);
+        while (a->q->count >= 128u) {
+            pthread_cond_wait(&a->q->not_full, &a->q->mu);
+        }
+        a->q->slots[a->q->tail].ptr = p;
+        a->q->slots[a->q->tail].size = size;
+        a->q->tail = (a->q->tail + 1u) % 128u;
+        a->q->count++;
+        pthread_cond_signal(&a->q->not_empty);
+        pthread_mutex_unlock(&a->q->mu);
+    }
+    pthread_mutex_lock(&a->q->mu);
+    a->q->producers_done++;
+    pthread_cond_broadcast(&a->q->not_empty);
+    pthread_mutex_unlock(&a->q->mu);
+    return NULL;
+}
+
+static void* mpmc_consumer(void* arg) {
+    struct mpmc_consumer_arg* a = (struct mpmc_consumer_arg*)arg;
+    a->failures = 0;
+    a->consumed = 0;
+    for (;;) {
+        pthread_mutex_lock(&a->q->mu);
+        while (a->q->count == 0u && a->q->producers_done < 4) {
+            pthread_cond_wait(&a->q->not_empty, &a->q->mu);
+        }
+        if (a->q->count == 0u && a->q->producers_done >= 4) {
+            pthread_mutex_unlock(&a->q->mu);
+            break;
+        }
+        mpmc_item it = a->q->slots[a->q->head];
+        a->q->head = (a->q->head + 1u) % 128u;
+        a->q->count--;
+        pthread_cond_signal(&a->q->not_full);
+        pthread_mutex_unlock(&a->q->mu);
+        unsigned char* p = (unsigned char*)it.ptr;
+        if (p[0] != 0x3C || p[it.size - 1u] != 0xC3) {
+            a->failures++;
+        }
+        velocity_alloc_free(p);
+        a->consumed++;
+    }
+    return NULL;
+}
+
+static void test_phase18_multiproducer_multiconsumer(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+
+    enum { PRODUCERS = 4, CONSUMERS = 4 };
+    mpmc_queue q;
+    memset(&q, 0, sizeof(q));
+    CHECK(pthread_mutex_init(&q.mu, NULL) == 0);
+    CHECK(pthread_cond_init(&q.not_empty, NULL) == 0);
+    CHECK(pthread_cond_init(&q.not_full, NULL) == 0);
+    pthread_t producers[PRODUCERS];
+    pthread_t consumers[CONSUMERS];
+    struct mpmc_producer_arg pargs[PRODUCERS];
+    struct mpmc_consumer_arg cargs[CONSUMERS];
+    for (int t = 0; t < CONSUMERS; ++t) {
+        cargs[t].q = &q;
+        cargs[t].failures = 0;
+        cargs[t].consumed = 0;
+        CHECK(pthread_create(&consumers[t], NULL, mpmc_consumer,
+                             &cargs[t]) == 0);
+    }
+    for (int t = 0; t < PRODUCERS; ++t) {
+        pargs[t].q = &q;
+        pargs[t].count = 350;
+        pargs[t].seed =
+            0x2545f4914f6cdd1dULL * (uint64_t)(t + 1) + 0x77u;
+        pargs[t].failures = 0;
+        CHECK(pthread_create(&producers[t], NULL, mpmc_producer,
+                             &pargs[t]) == 0);
+    }
+    long total_consumed = 0;
+    for (int t = 0; t < PRODUCERS; ++t) {
+        pthread_join(producers[t], NULL);
+        CHECK(pargs[t].failures == 0);
+    }
+    for (int t = 0; t < CONSUMERS; ++t) {
+        pthread_join(consumers[t], NULL);
+        CHECK(cargs[t].failures == 0);
+        total_consumed += cargs[t].consumed;
+    }
+    CHECK(total_consumed == PRODUCERS * 350);
+    pthread_cond_destroy(&q.not_full);
+    pthread_cond_destroy(&q.not_empty);
+    pthread_mutex_destroy(&q.mu);
+
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
+static void test_phase18_remote_reclamation_and_churn(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+    CHECK(base.slabs_current == 0u);
+
+    enum { ROUNDS = 6, THREADS = 4, COUNT = 600 };
+    static struct phase18_block blocks[COUNT];
+    atomic_store_explicit(&g_churn_stop, 0, memory_order_relaxed);
+    pthread_t verifier;
+    CHECK(pthread_create(&verifier, NULL, verify_loop_worker, NULL) == 0);
+    for (int round = 0; round < ROUNDS; ++round) {
+        for (int i = 0; i < COUNT; ++i) {
+            size_t size = 512u; /* multiple slabs per round */
+            unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+            CHECK(p != NULL);
+            if (p) {
+                p[0] = 0x5A;
+                p[size - 1u] = 0xA5;
+            }
+            blocks[i].ptr = p;
+            blocks[i].size = size;
+        }
+        pthread_t tids[THREADS];
+        struct remote_free_batch_arg args[THREADS];
+        for (int t = 0; t < THREADS; ++t) {
+            args[t].blocks = blocks;
+            args[t].count = COUNT;
+            args[t].begin = (size_t)t * (COUNT / THREADS);
+            args[t].end = t == THREADS - 1
+                              ? COUNT
+                              : (size_t)(t + 1) * (COUNT / THREADS);
+            args[t].flush_periodically = (t % 2) == 0;
+            CHECK(pthread_create(&tids[t], NULL, remote_free_batch_worker,
+                                 &args[t]) == 0);
+        }
+        for (int t = 0; t < THREADS; ++t) {
+            pthread_join(tids[t], NULL);
+            CHECK(args[t].failures == 0);
+        }
+        velocity_alloc_snapshot after;
+        snapshot_ok(&after);
+        CHECK(after.live_allocations == 0u);
+        CHECK(after.bytes_live == 0u);
+        CHECK(after.cached_blocks == 0u);
+        CHECK(after.slabs_current == 0u);
+        CHECK(after.slab_bytes_current == 0u);
+        CHECK(after.mapped_bytes_current == 0u);
+        CHECK(after.slabs_reclaimed_total > base.slabs_reclaimed_total);
+    }
+    atomic_store_explicit(&g_churn_stop, 1, memory_order_relaxed);
+    pthread_join(verifier, NULL);
+
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    verify_ok();
+}
+
 int main(void) {
     CHECK(velocity_alloc_abi_version() == VELOCITY_ALLOC_ABI_VERSION);
     test_basic_sizes();
@@ -1332,6 +1723,9 @@ int main(void) {
     test_tls_destructor_flush_burst();
     test_partial_slab_reclamation_safety();
     test_phase17_long_stress();
+    test_phase18_a_alloc_b_free_and_many_alloc_one_free();
+    test_phase18_multiproducer_multiconsumer();
+    test_phase18_remote_reclamation_and_churn();
 
     velocity_alloc_stats final_stats;
     velocity_alloc_get_stats(&final_stats);

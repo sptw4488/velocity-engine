@@ -153,3 +153,35 @@ frees), and reclamation fields documenting partial-decommit support/bytes. Defau
 (up to 32, max 8 entries) for oversubscription checks. `memory-eval` passes the helper JSON
 through unchanged in one sanitized child per allocator, so the schema bump is additive and
 the parent process allocator/environment contract is unchanged.
+
+## TD-023 Phase 18 remote-free overflow batching and padded class spinlocks
+Remote frees overflowing a full per-thread cache contended on per-class mutexes. Phase 18
+stores the allocating thread-cache token in the unused small-block `span_or_align` field
+(only compared for pointer inequality, never dereferenced; written before ACTIVE release and
+read after ACTIVE acquire, refreshed on every pop/global allocation). When a full cache
+overflows on a block with a different token, `tls_overflow_remote` takes the class lock then
+the cache lock, pushes all cached blocks (<=16) to global slab free lists under one class
+lock and retains the new block as entry 0. Same-thread overflow keeps the documented
+one-block global push, preserving cap-16/ownership semantics, slab `outstanding` accounting,
+cache-flush/reclamation behavior, snapshot/verify and ABI v2. Class locks are 64-byte-padded
+atomic spinlocks (`vel_class_lock`: atomic exchange acquire, relaxed spin with pause and
+`sched_yield` after 128 spins, release unlock) preserving lock order class locks ascending
+-> registry -> cache locks. Stale/reused TLS tokens safely degrade to the same-thread path.
+Class-only spinlocks without batching were rejected (no consistent standard gain; legacy
+ring collapse unchanged); batch TLS refill, same-thread batch flush and owner-aware
+remote-free-into-allocator-cache were rejected because they change documented cache
+lifetime/ownership semantics; partial-slab `madvise` remains rejected as unsafe with the
+current embedded-metadata layout.
+
+## TD-024 Isolated benchmark schema v5 (remote-free contention workloads)
+Schema 5 is an additive extension over schema 4 preserving all existing JSON fields,
+workloads and deterministic seeds, and adding four contention workloads across the requested
+thread counts: `hot_small_classes` (rotating 16..128 B classes), `batched_handoff` (batched
+random-size 16..512 B SPSC ring handoff), `remote_free_exchange` (per-thread bulk
+alloc/remote-free rounds synchronized by barriers) and `thread_churn` (repeated create/join
+waves exiting with populated caches). Legacy `hot_small_class` and `cross_thread_free`
+remain. Comparisons use identical compiler flags and, for Phase 17 vs Phase 18, the same
+schema-v5 harness linked against the Phase 17 allocator copy so only allocator code differs;
+each allocator runs in an independent process, repeated across independent process
+replications, with medians and both real-desktop (profile A) and lower-background/reversed
+order (profile B) conditions recorded separately in `BENCHMARK_RESULTS.md`.
