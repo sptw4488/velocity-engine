@@ -79,7 +79,7 @@ jobs:
       - name: Test allocator under TSan
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: ctest --test-dir build-tsan --output-on-failure -R '^(alloc_unit|alloc_bench_smoke)$'
+        run: ctest --test-dir build-tsan --output-on-failure -R '^(alloc_unit|alloc_bench_smoke|alloc_bench_steady_smoke)$'
 
   memory-shim:
     runs-on: ubuntu-24.04

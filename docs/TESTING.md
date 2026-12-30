@@ -8,13 +8,13 @@ never presented as validated. Run subsets with CTest label filters.
 | Unit / fixture | `unit`, `fixture` | Parser, config, statistics and synthetic fixture tests (no hardware dependency). |
 | CLI integration | `cli`, `integration` | Exercises built CLI commands and JSON output on the host. |
 | Simulated instrumentation | `mock`, `preload` | Fake GLX provider injected via `LD_PRELOAD` to verify interposition safety; mock `xvfb-run` test verifies preload env does not leak into the display wrapper. |
-| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, exhaustive class-boundary mapping, alignment, overflow, realloc, stats, slab reclamation/active-block preservation, cache overflow ownership, cross-thread/TLS flush, cache-flush race workers with concurrent verify, TLS destructor burst churn, partial-slab live-hole reuse/reclamation safety, concurrent snapshot/verify, fragmentation edges, long multithreaded stress, and Phase 18 A-alloc/B-free/many-alloc-one-free, 4-producer/4-consumer MPMC, remote-free reclamation/thread-exit/flush/verify churn. Also isolated memory-evaluation unit tests (ELF path validation, sanitized child env, parent allocator/env preservation, child failure/timeout/output-limit recovery, probe states). |
+| Allocator unit/stress | `unit`, `allocator` | Standalone Velocity Memory API tests: size classes, exhaustive class-boundary mapping, alignment, overflow, realloc, stats, slab reclamation/active-block preservation, cache overflow ownership, cross-thread/TLS flush, cache-flush race workers with concurrent verify, TLS destructor burst churn, partial-slab live-hole reuse/reclamation safety, concurrent snapshot/verify, fragmentation edges, long multithreaded stress, Phase 18 A-alloc/B-free/many-alloc-one-free, 4-producer/4-consumer MPMC, remote-free reclamation/thread-exit/flush/verify churn, and Phase 19 multi-class concurrent alloc/free/remote-free flow. Also isolated memory-evaluation unit tests (ELF path validation, sanitized child env, parent allocator/env preservation, child failure/timeout/output-limit recovery, probe states). |
 | Experimental shim | `unit`, `allocator`, `shim` | Opt-in shim build only (`VELOCITY_BUILD_MEMORY_SHIM=ON`): malloc/calloc/realloc/free/aligned/foreign-pointer semantics, early initialization recursion safety, threads/cross-thread frees, verification and process teardown in a dedicated `LD_PRELOAD` child. |
 | Real graphics | `real`, `graphics` | Real system GLX/EGL drivers and real Vulkan loader/Intel ANV. Skips (77) if unavailable. |
 | Vulkan layer | `real`, `graphics`, `vulkan` | Headless Vulkan device and headless swapchain frame loop under the layer. |
 | Compatibility | `real`, `compat` | Proton/Wine environment variable preservation with a real Vulkan process. |
 | Packaging | `integration`, `packaging` | User-local install, reinstall, uninstall and data preservation. |
-| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone (schema v5) allocator benchmark smoke with multithread scaling/efficiency and six contention workloads (warm-up/repeated runs, latency/throughput/fragmentation/RSS/reclamation, partial-decommit capability fields; isolated children for `memory-eval`; host variance recorded). |
+| Performance | `perf`, `allocator` | Overhead/stability benchmarks and standalone (schema 6) allocator benchmark smoke with multithread scaling/efficiency, six contention workloads, nine time-bounded steady-state workloads and four allocator-free harness controls (warm-up/repeated runs, latency/throughput/fragmentation/RSS/reclamation, partial-decommit capability fields, snapshot/verify; isolated children for `memory-eval`; host variance recorded). |
 
 ## Commands
 
@@ -26,6 +26,42 @@ ctest --test-dir build -L packaging
 ctest --test-dir build -L perf
 ctest --test-dir build -L allocator
 ```
+
+## Phase 19 steady-state allocator validation notes
+- Schema-6 benchmark tests: `tests/test_alloc_steady.sh` (CTest
+  `alloc_bench_steady_smoke`) checks schema 5 compatibility/disabled default state, schema 6
+  with `--steady-ms` enabling 9 workloads x 2 thread counts and 4 controls x 2 thread counts,
+  finite rates, realloc preservation, logical-op accounting and zero residual snapshot state
+  after flush. `tests/test_memory_eval.sh` asserts schema 6. `tests/test_alloc.c` adds
+  `test_phase19_multiclass_concurrent_flow` (concurrent multi-class alloc/free, cross-thread
+  frees and flow checks with verify/snapshot); existing Phase 18 tests are unchanged.
+- Phase 19 final-tree verification (GCC 16.2.1, Clang 23.1.7, CachyOS x86_64; logs in
+  `/tmp/opencode/p19/verify_final/`):
+  - GCC Release `-Werror` (`build`): 37/37; GCC strict Release `-Werror` (`build-strict`):
+    37/37; Clang Release `-Werror` (`build-clang`): 37/37.
+  - ASan/UBSan (`build-asan`, `ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0:halt_on_error=1`,
+    `UBSAN_OPTIONS=print_stacktrace=1`): 37/37; scoped LSan (`detect_leaks=1`, excluding
+    `vulkan_layer_smoke|vulkan_swapchain_smoke|proton_env_preservation`): 34/34.
+  - Clang TSan (`build-tsan`,
+    `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`):
+    `alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`, `alloc_bench_steady_smoke`
+    4/4. ASan and TSan steady runs reported schema 6, 27 workload entries (9 x 1/2/4T), 12
+    control entries (4 x 1/2/4T), `steady_state.verify_ok=true`, zero stderr; repeated strict
+    steady smoke passed 100/100 runs (schema 6, 18 workloads, 8 controls at 1/2T).
+  - Opt-in shim (`build-shim`, `-DVELOCITY_BUILD_MEMORY_SHIM=ON`): 38/38.
+    `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh`: rc=0. `git diff --check`:
+    rc=0.
+- Phase 19 final matrix uses identical statically linked harness binaries
+  (`bench_p19`/`bench_p18` byte-identical) because the CMake benchmark links
+  `libvelocityalloc.so` dynamically (~17% per-call linkage artifact); Functional/sanitizer
+  tests use CMake builds. Profile A (real desktop apps active, 3 reps) and Profile B
+  (reversed allocator order, 5 reps, lower-background reference, **not** isolated) plus 16T
+  oversubscribed stress (2 reps) are recorded in `BENCHMARK_RESULTS.md`; constraints:
+  `perf record` blocked by `perf_event_paranoid=2`, PSI absent, mimalloc unavailable.
+- No allocator optimization was accepted in Phase 19. A deferred-`munmap` candidate improved
+  contended 8T remote-free exchange but regressed sustained 8T thread churn, so
+  `src/alloc/alloc.c` remains byte-identical to Phase 18 and `velocity_p19`/`velocity_p18`
+  form an A/A control.
 
 ## Phase 18 cross-thread allocator validation notes
 - `test_alloc.c` additions (existing tests unchanged): `test_phase18_a_alloc_b_free_and_many_alloc_one_free`

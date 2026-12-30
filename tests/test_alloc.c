@@ -1700,6 +1700,198 @@ static void test_phase18_remote_reclamation_and_churn(void) {
     verify_ok();
 }
 
+
+struct phase19_block {
+    unsigned char* ptr;
+    size_t size;
+};
+
+struct phase19_arg {
+    int id;
+    int threads;
+    int rounds;
+    struct phase19_block* blocks; /* threads * batch */
+    size_t batch;
+    pthread_barrier_t* barrier;
+    uint64_t state;
+    uint64_t failures;
+};
+
+static const size_t p19_sizes[] = {
+    16u,    32u,    48u,    64u,    96u,    128u,   192u,   256u,
+    384u,   512u,   768u,   1024u,  1536u,  2048u,  3072u,  4096u,
+    6144u,  8192u,  12288u, 16384u, 20480u, 24576u, 32256u, 32768u,
+};
+
+static void* phase19_multiclass_worker(void* raw) {
+    struct phase19_arg* w = (struct phase19_arg*)raw;
+    w->state = 0x9e3779b97f4a7c15ULL * (uint64_t)(w->id + 1) ^
+               0xd1b54a32d192ed03ULL;
+    struct phase19_block* mine = &w->blocks[(size_t)w->id * w->batch];
+    struct phase19_block* next =
+        &w->blocks[(size_t)((w->id + 1) % w->threads) * w->batch];
+    const size_t n_sizes = sizeof(p19_sizes) / sizeof(p19_sizes[0]);
+    for (int round = 0; round < w->rounds; ++round) {
+        for (size_t i = 0; i < w->batch; ++i) {
+            uint64_t r = next_rand(&w->state);
+            size_t size = p19_sizes[((size_t)(w->id * 5) + i * 3u +
+                                     (size_t)round) %
+                                    n_sizes];
+            if (size < 16u) size = 16u;
+            if (size > 32768u) size = 32768u;
+            if ((i % 23u) == 0u && (round & 1) == 0) {
+                size = 40000u + (size_t)((r % 16u) * 1024u);
+            }
+            unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+            if (!p) {
+                ++w->failures;
+                mine[i].ptr = NULL;
+                mine[i].size = 0u;
+                continue;
+            }
+            p[0] = 0x5Au;
+            p[size - 1u] = 0xA5u;
+            if ((i % 5u) == 0u && size <= 32768u) {
+                size_t old_size = size;
+                size_t new_size = old_size + 64u;
+                if (new_size > 32768u) new_size = 32768u;
+                if (new_size != old_size) {
+                    unsigned char* q =
+                        (unsigned char*)velocity_alloc_realloc(p, new_size);
+                    if (!q) {
+                        ++w->failures;
+                        velocity_alloc_free(p);
+                        mine[i].ptr = NULL;
+                        mine[i].size = 0u;
+                        continue;
+                    }
+                    if (q[0] != 0x5Au || q[old_size - 1u] != 0xA5u) {
+                        ++w->failures;
+                    }
+                    p = q;
+                    size = new_size;
+                    p[0] = 0x5Au;
+                    p[size - 1u] = 0xA5u;
+                }
+            }
+            mine[i].ptr = p;
+            mine[i].size = size;
+        }
+        (void)pthread_barrier_wait(w->barrier);
+        for (size_t i = 0; i < w->batch; ++i) {
+            struct phase19_block b = next[i];
+            if (b.ptr) {
+                if (b.size < 2u || b.ptr[0] != 0x5Au ||
+                    b.ptr[b.size - 1u] != 0xA5u) {
+                    ++w->failures;
+                }
+                velocity_alloc_free(b.ptr);
+            }
+            next[i].ptr = NULL;
+            next[i].size = 0u;
+        }
+        (void)pthread_barrier_wait(w->barrier);
+        if (((round + w->id) % 7) == 0) {
+            (void)velocity_alloc_flush_thread_cache();
+        }
+        if ((round % 11) == 0) {
+            velocity_alloc_snapshot snap;
+            snapshot_ok(&snap);
+            if (snap.slabs_current > snap.slabs_mapped_total) ++w->failures;
+        }
+    }
+    return NULL;
+}
+
+static void test_phase19_multiclass_concurrent_flow(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+    CHECK(base.slabs_current == 0u);
+
+    enum { THREADS = 4, BATCH = 96, ROUNDS = 36 };
+    static struct phase19_block blocks[THREADS * BATCH];
+    memset(blocks, 0, sizeof(blocks));
+    pthread_barrier_t barrier;
+    CHECK(pthread_barrier_init(&barrier, NULL, THREADS) == 0);
+    pthread_t tids[THREADS];
+    struct phase19_arg args[THREADS];
+    for (int t = 0; t < THREADS; ++t) {
+        args[t].id = t;
+        args[t].threads = THREADS;
+        args[t].rounds = ROUNDS;
+        args[t].blocks = blocks;
+        args[t].batch = BATCH;
+        args[t].barrier = &barrier;
+        args[t].state = 0u;
+        args[t].failures = 0u;
+    }
+    atomic_store_explicit(&g_churn_stop, 0, memory_order_relaxed);
+    pthread_t verifier;
+    CHECK(pthread_create(&verifier, NULL, verify_loop_worker, NULL) == 0);
+    for (int t = 0; t < THREADS; ++t) {
+        CHECK(pthread_create(&tids[t], NULL, phase19_multiclass_worker,
+                             &args[t]) == 0);
+    }
+    for (int t = 0; t < THREADS; ++t) {
+        pthread_join(tids[t], NULL);
+        CHECK(args[t].failures == 0u);
+    }
+    atomic_store_explicit(&g_churn_stop, 1, memory_order_relaxed);
+    pthread_join(verifier, NULL);
+    pthread_barrier_destroy(&barrier);
+
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot after;
+    snapshot_ok(&after);
+    CHECK(after.live_allocations == 0u);
+    CHECK(after.bytes_live == 0u);
+    CHECK(after.bytes_usable_live == 0u);
+    CHECK(after.cached_blocks == 0u);
+    CHECK(after.slabs_current == 0u);
+    CHECK(after.slab_bytes_current == 0u);
+    CHECK(after.mapped_bytes_current == 0u);
+    CHECK(after.slabs_reclaimed_total > base.slabs_reclaimed_total);
+    verify_ok();
+
+    /* Repeated short-lived waves exit with populated caches and remote-free
+       handoffs, then reclamation is checked after every wave. */
+    for (int wave = 0; wave < 10; ++wave) {
+        enum { WAVE_THREADS = 3, WAVE_BATCH = 64, WAVE_ROUNDS = 3 };
+        static struct phase19_block wblocks[WAVE_THREADS * WAVE_BATCH];
+        memset(wblocks, 0, sizeof(wblocks));
+        pthread_barrier_t wbarrier;
+        CHECK(pthread_barrier_init(&wbarrier, NULL, WAVE_THREADS) == 0);
+        pthread_t wtids[WAVE_THREADS];
+        struct phase19_arg wargs[WAVE_THREADS];
+        for (int t = 0; t < WAVE_THREADS; ++t) {
+            wargs[t].id = t;
+            wargs[t].threads = WAVE_THREADS;
+            wargs[t].rounds = WAVE_ROUNDS;
+            wargs[t].blocks = wblocks;
+            wargs[t].batch = WAVE_BATCH;
+            wargs[t].barrier = &wbarrier;
+            wargs[t].state = 0u;
+            wargs[t].failures = 0u;
+            CHECK(pthread_create(&wtids[t], NULL, phase19_multiclass_worker,
+                                 &wargs[t]) == 0);
+        }
+        for (int t = 0; t < WAVE_THREADS; ++t) {
+            pthread_join(wtids[t], NULL);
+            CHECK(wargs[t].failures == 0u);
+        }
+        pthread_barrier_destroy(&wbarrier);
+        (void)velocity_alloc_flush_thread_cache();
+        velocity_alloc_snapshot snap;
+        snapshot_ok(&snap);
+        CHECK(snap.live_allocations == 0u);
+        CHECK(snap.cached_blocks == 0u);
+        CHECK(snap.slabs_current == 0u);
+        verify_ok();
+    }
+}
+
 int main(void) {
     CHECK(velocity_alloc_abi_version() == VELOCITY_ALLOC_ABI_VERSION);
     test_basic_sizes();
@@ -1726,6 +1918,7 @@ int main(void) {
     test_phase18_a_alloc_b_free_and_many_alloc_one_free();
     test_phase18_multiproducer_multiconsumer();
     test_phase18_remote_reclamation_and_churn();
+    test_phase19_multiclass_concurrent_flow();
 
     velocity_alloc_stats final_stats;
     velocity_alloc_get_stats(&final_stats);

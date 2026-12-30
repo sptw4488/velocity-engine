@@ -185,3 +185,54 @@ schema-v5 harness linked against the Phase 17 allocator copy so only allocator c
 each allocator runs in an independent process, repeated across independent process
 replications, with medians and both real-desktop (profile A) and lower-background/reversed
 order (profile B) conditions recorded separately in `BENCHMARK_RESULTS.md`.
+
+## TD-025 Phase 19 steady-state schema v6 and rejected deferred-`munmap` candidate
+Policy: no success claim smaller than observed variance; measurements must separate harness
+overhead from allocator behavior without pretending it can be blindly subtracted.
+
+Schema 6 is an additive extension over schema 5: `BENCH_SCHEMA_VERSION` becomes 6, every
+schema-5 field/workload/seed is preserved, and `steady_state` plus `harness_control`
+objects are always emitted (disabled/empty by default so schema-5 CLI behavior is unchanged
+unless `--steady-ms`/`--control-ms` are passed). Steady workloads are time-bounded rather
+than per-operation barriered: same-thread work runs 64-op bursts, MPMC uses a preallocated
+256-slot padded (320-byte) Vyukov-style bounded batch queue (16-block batches, 4
+batches/burst), remote exchange uses preallocated block arrays with barriers per 512-op
+batch and a two-slot `_Atomic int continue_flag[2]` (the original single flag allowed a
+fast peer to overwrite the continue value before a slower peer observed it), and thread
+churn coordinates per-batch create/join waves. Workers check time per burst/retry, not per
+operation; worker arguments are 64-byte aligned and allocated once. Content marks, realloc
+preservation checks, logical-op accounting, scaling vs 1T/efficiency and
+`steady_state.verify_ok` (Velocity requires zero live/cached/current slabs after flush) are
+reported. Four allocator-free controls (`same_thread_metadata_only`, `mpmc_queue_only`,
+`exchange_barrier_only`, `thread_churn_create_join`) report coordination bounds with
+`auto_subtracted: false`; they omit memory traffic, branch/cache/TLB and false-sharing
+effects and are never subtracted. The two-slot continue flag is required for correctness;
+single-slot exchange deadlocked intermittently under stress.
+
+Measurement artifact: the CMake-built `velocity-allocator-bench` links `libvelocityalloc.so`
+as a shared library while competitor allocators are linked into the executable, adding
+~17% per-call overhead to Velocity in that binary. Final Phase 19 comparison therefore uses
+one byte-identical statically linked harness binary for every allocator
+(`velocity_p19` == `velocity_p18`, sha256 `d55f8fcb...`). CMake builds remain authoritative
+for functional/sanitizer tests.
+
+Allocator decision: no optimization accepted. Diagnostic counters from a disposable
+instrumented copy (outside the committed tree) showed TLS-hit-dominated same-thread,
+multi-class and sustained-pressure workloads are cache-lock/bookkeeping-bound; class cache
+overflow/drain drives `class_cache_cycle`; MPMC/remote-exchange/P-C imbalance consumers
+have `pop_hit=0` allocation misses with heavy remote-overflow flushing and class contention;
+thread churn adds flush/slab-transition and ~20–30 µs create/join control cost. A
+deferred-`munmap` candidate (deferring slab reclamation when remote frees overflow caches)
+substantially improved contended 8T remote-free exchange in Profile A (9.85 -> 17.15 M
+allocator calls/s; A/B 9.85/10.64 -> 17.15/17.22 M) but consistently regressed sustained 8T
+thread churn (A 4.08 -> 3.27 M, B 4.05 -> 3.00 M; -20% to -26%) and did not improve the
+standard summary (A 32.06 -> 31.66 M, B 32.27 -> 31.80 M); a remote-overflow-only deferral
+did not remove the churn regression. It was rejected as a trade of one workload for a
+Phase 18 gain and as added reclamation-delay lifetime complexity. `src/alloc/alloc.c` was
+restored byte-for-byte from Phase 18 (sha256 `31f43072...`), so all Phase 17/18 gains,
+ABI v2, cap-16 ownership, flush/reclamation, snapshot/verify, stats and shim delegation are
+unchanged. Earlier rejected designs remain (class-only spinlocks without batching, batch
+TLS refill, same-thread batch flush, owner-aware remote-free-into-allocator-cache,
+partial-slab `madvise`). Phase 20 should target allocation-miss/global-path and per-class
+synchronization in handoff/remote-free workloads, class cache overflow/drain behavior and
+thread-exit flush/reclamation only with a full correctness/lifetime design.

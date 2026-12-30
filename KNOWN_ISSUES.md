@@ -23,8 +23,18 @@
   does not flush a report.
 - OpenGL reports contain swap intervals, not GPU or display timing.
 - Allocator contention is not observable via portable procfs interfaces.
-- Benchmarks are on a non-isolated desktop; long-run stability was measured over
-  3000-iteration sampling runs, not multi-hour soak tests.
+- Benchmarks are on a non-isolated desktop (apps left running); long-run stability was
+  measured over 3000-iteration sampling runs, not multi-hour soak tests. PSI
+  (`/proc/pressure/*`) is absent, `perf record` sampling is blocked by
+  `perf_event_paranoid=2` (`perf stat` works), and mimalloc is not installed on this host.
+- Phase 19 steady-state and harness-control timings are host microbenchmarks. Controls
+  bound metadata/queue/barrier/create-join coordination cost but do not model memory
+  traffic, branch/cache/TLB effects or false sharing, and are never automatically
+  subtracted. Profile B is a reversed-order lower-background reference, not isolated or
+  quiescent. 16T runs are oversubscribed on this 4C/8T host. The final matrix uses
+  identical statically linked harness binaries to avoid the ~17% per-call shared-library
+  linkage artifact of the CMake benchmark binary; that is a measurement artifact, not an
+  allocator difference. No claim smaller than observed spread is made.
 
 ## Phase 12 audit notes
 - Vulkan present-interval statistics are global across queues; multiple queues interleave
@@ -47,9 +57,9 @@
   the mapping base, free-list links live in freed block payloads, blocks may straddle pages,
   and TLS-cached blocks must stay readable for magic/ownership verification; decommitting any
   page containing live, free-list, metadata or cached blocks would corrupt state or break
-  verification. Schema v4 reports `partial_decommit_supported=false` and
-  `partial_decommit_bytes=0`; full-slab reclamation returns per-run RSS to baseline in
-  benchmark runs. Large mappings are unmapped on free, but shrinking a large realloc in place
+  verification. Schema 4+ (current schema 6) reports `partial_decommit_supported=false`
+  and `partial_decommit_bytes=0`; full-slab reclamation returns per-run RSS to baseline in
+  benchmark runs, but requires a cache flush or thread exit for cached blocks. Large mappings are unmapped on free, but shrinking a large realloc in place
   does not release tail pages.
 - Snapshot/verification APIs inspect allocator-owned metadata while holding class/registry/cache
   locks. Current gauges can be momentarily approximate under concurrent mutation; snapshot and
@@ -69,9 +79,19 @@
   schema-v5 `remote_free_exchange` and `thread_churn` medians improved ~12–30% and ~37–44%
   respectively across profiles A/B; standard single-thread throughput shows a small ~1.4%
   token-maintenance cost, and raw production allocator comparisons still favor
-  jemalloc/tcmalloc-minimal. Per-thread stats are folded on snapshot/stats/reset/thread exit
-  and live gauges remain momentarily approximate under concurrent mutation. No claim of
-  allocator superiority or game performance is made.
+  jemalloc/tcmalloc-minimal. Phase 19 steady-state diagnostics (disposable instrumented
+  copy, not shipped) showed TLS-hit-dominated same-thread/multi-class/pressure workloads
+  are mainly cache-lock/bookkeeping-bound, while `class_cache_cycle` suffers same-thread
+  cache overflow and class-lock/slab-transition cost, and MPMC/remote-exchange/P-C
+  imbalance consumers have `pop_hit=0` allocation misses with heavy remote-overflow flush
+  and class contention. `thread_churn_sustained` includes large thread create/join flush
+  and slab reclamation work. Phase 19 accepted no allocator optimization: a
+  deferred-`munmap` candidate improved 8T remote-exchange in Profile A (9.85 -> 17.15 M
+  allocator calls/s) but regressed 8T thread churn (~20-26% in A/B) and did not improve the
+  standard summary, so `src/alloc/alloc.c` remains byte-identical to Phase 18. Per-thread
+  stats are folded on snapshot/stats/reset/thread exit and live gauges remain momentarily
+  approximate under concurrent mutation. No claim of allocator superiority or game
+  performance is made.
 - Cross-thread contention remains weaker than production allocators in absolute terms.
   Legacy `cross_thread_free` stayed below 1T at 8T for Velocity and most competitors because
   the 64-slot SPSC ring/yield handoff dominates; `hot_small_class`/`hot_small_classes` scale
@@ -89,8 +109,12 @@
   `clock_gettime` overhead (~28–30 ns P50 here), throughput uses one timer pair, and VmHWM
   fields are process-lifetime high-water marks affected by warm-up/repeated runs. Comma-
   separated `--allocator` runs share one process heap. Explicit `LD_PRELOAD` is needed for
-  jemalloc when initial-exec TLS blocks dlopen (benchmark process only). Results are not
-  application performance claims or allocator superiority evidence.
+  jemalloc when initial-exec TLS blocks dlopen (benchmark process only). Schema 6's steady
+  workloads are time-bounded rather than per-operation-barriered and preallocate worker
+  structures, but still include harness batching/barrier/queue costs disclosed by the
+  controls; they are not allocator-only timings. Some steady workloads had spread up to
+  38.6% (Velocity `class_cache_cycle` in Profile B) and 16T spread up to 36.3%. Results are
+  not application performance claims or allocator superiority evidence.
 - `[memory_evaluation] velocity_memory` / `velocity memory-eval` is an isolated evaluation
   interface only; it does not select Velocity Memory for applications or replace the CLI
   process allocator.
@@ -106,13 +130,20 @@
   and cross-thread contention remains behind production allocators in absolute terms. Phase
   18 profile A/B results (schema v5) improve `remote_free_exchange` and `thread_churn` but
   profile B is still a non-isolated desktop and several contention workloads are harness/
-  scheduler dominated; mimalloc is unavailable on the host, `/proc/pressure/*` is absent,
-  and `perf record` sampling is blocked by `perf_event_paranoid=2` (`perf stat` works).
+  scheduler dominated. Phase 19 schema-6 steady results (Profile A 3 reps, Profile B 5 reps
+  reversed order, both non-isolated desktop conditions; 16T oversubscribed stress) show no
+  accepted allocator optimization: P19 vs P18 is an A/A control with differences within
+  spread, while Velocity still trails tcmalloc/jemalloc in raw steady rates on most
+  workloads (notably `class_cache_cycle`, remote exchange and thread churn) and retains its
+  clear RSS-return/reclamation advantage (165 slabs -> 0, 2,992 kB RSS after flush in
+  Profile A). mimalloc is unavailable on the host, `/proc/pressure/*` is absent, and
+  `perf record` sampling is blocked by `perf_event_paranoid=2` (`perf stat` works).
   The 16-thread point is oversubscribed on this 4C/8T host and noisy. No
   game/application performance claim is made.
-- Allocator TSan coverage is limited to `alloc_unit` + `alloc_bench_smoke` under the
+- Allocator TSan coverage is limited to `alloc_unit`, `alloc_bench_smoke`,
+  `alloc_bench_glibc_smoke` and `alloc_bench_steady_smoke` under the
   `VELOCITY_ENABLE_TSAN=ON` Clang build (and the CI `allocator-tsan` job); other tests are
-  not run under TSan. The opt-in shim CI job runs the 37-test shim build; the shim remains
+  not run under TSan. The opt-in shim CI job runs the 38-test shim build; the shim remains
   experimental, uninstalled and never auto-injected.
 
 ## Platform behavior

@@ -635,3 +635,468 @@ Phase 17 -> Phase 18 contention medians (showing gain beyond run-to-run spread):
   binaries built with identical flags. Existing schema-v4 fields are preserved additively.
 - No partial-slab `madvise` decommit; full-slab reclamation only. Timer overhead is included
   and these are synthetic microbenchmarks — no game/frame-time claim is made.
+
+## Phase 19 Velocity Memory steady-state validation (Unreleased)
+Started from clean Phase 18 commit `19ca96f92da02efb1617ca6d151ed494e1f60eb3` on
+CachyOS x86_64 (kernel `7.4.0-1-cachyos`, Intel i5-1145G7 4C/8T, 15 GiB RAM), GCC 16.2.1
+Release, Clang 23.1.7 available, glibc 2.44. Velocity code in `src/alloc/alloc.c` is
+byte-identical to Phase 18 (`sha256 31f43072b35252dfecd936da183ee54b76f03f26949d085d1dde8b866a3985c6`
+equals `HEAD:src/alloc/alloc.c`); no allocator optimization was accepted in Phase 19. The
+static comparison binaries `/tmp/opencode/p19/bench_p19` and `/tmp/opencode/p19/bench_p18`
+are byte-identical (`sha256 d55f8fcb8940b9da324fd3f14706bd123ff77deb4f60254039fe4f5675af8991`),
+so `velocity_p19` vs `velocity_p18` is an A/A control. The CMake-built benchmark links
+`libvelocityalloc.so` as a shared library and adds ~17% per-call overhead versus the static
+comparison binary; the Phase 19 matrix therefore uses identical statically linked harness
+binaries for every allocator (same GCC flags and harness source) so the comparison is not
+confounded by linkage. That is a measurement artifact, not an allocator behavioral difference.
+
+### Schema 6 harness and steady-state methodology
+Schema 6 is an additive extension over schema 5: `BENCH_SCHEMA_VERSION` is 6 and every
+schema-5 field, workload, seed and default behavior is preserved. New additive JSON objects
+`steady_state` and `harness_control` are always emitted (disabled/empty with default CLI
+usage), with `steady_state.workload_count` and `harness_control.control_count` reporting the
+actual selected counts. New CLI options (documented in `src/alloc/allocator_bench.c`):
+- `--steady-ms N`: enable sustained workloads for N ms per workload/thread count
+  (`0` default disables; positive clamped 10..60000).
+- `--steady-warmup-ms N`: untimed warm-up per steady case (default max(10, steady-ms/5)
+  capped at steady-ms).
+- `--steady-threads LIST`: thread counts for steady phases (default same as `--threads`).
+- `--steady-workloads LIST|all`: workload names or `all` (default `all`).
+- `--control-ms N`: harness-only controls (`0` when steady disabled, otherwise default
+  `--steady-ms`; clamped 5..60000).
+
+Nine deterministic sustained workloads cover same-thread mixed alloc/free/realloc
+(`same_thread_mixed`), multiple small/medium/larger size classes (`multi_class_mix`),
+sustained high-live-set pressure (`sustained_pressure`), class cache refill/overflow/drain
+(`class_cache_cycle`), balanced MPMC handoff (`mpmc_handoff_balanced`), bulk remote-free
+exchange (`remote_free_exchange_sustained`), producer/consumer imbalance in both directions
+(`pc_imbalance_producers`, `pc_imbalance_consumers`) and sustained create/join churn
+(`thread_churn_sustained`). Workers are time-bounded and check the clock per burst/retry
+(64-op same-thread bursts, 64-slot MPMC burst batches of 16 blocks/4 batches, exchange
+batches of 512 ops per barrier round), not per operation. MPMC uses a preallocated 256-slot
+64-byte-padded Vyukov-style bounded batch queue (320-byte slots); exchange uses preallocated
+block arrays and barriers per batch; all worker argument structures are 64-byte aligned and
+preallocated. Each steady workload runs warm-up then measures sustained elapsed time, total
+allocator calls, logical ops, calls/s, logical ops/s, ns per allocator call, scaling vs 1T
+and scaling efficiency. Output includes content marks for allocated blocks, realloc
+preservation checks (only when growing/non-shrinking), a Velocity snapshot after the steady
+suite and `verify_ok`; a Velocity steady run requires zero live/cached blocks and zero
+current slabs after flush. In the final matrix every run reported zero live allocations,
+zero cached blocks, zero current slabs, zero mapped bytes, `verify_ok=true` and zero stderr.
+
+Four harness-only controls estimate coordination overhead without allocator calls:
+`same_thread_metadata_only` (size schedule/rng/burst/slot work), `mpmc_queue_only`
+(preallocated queue enqueue/dequeue only), `exchange_barrier_only` (barriers and block-array
+coordination only) and `thread_churn_create_join` (thread create/join lifecycle only). They
+are reported separately with `auto_subtracted: false`, are never subtracted automatically
+from allocator timings, and do not capture branch/cache/false-sharing effects or memory
+footprint; they only bound part of harness cost. Steady timings and controls use medians
+across independent process replications.
+
+### Measurement conditions (final matrix)
+The final matrix ran 2026-12-30 +0300 using independent processes per allocator with
+counterbalanced order, `--json` output parsed for every run (`rc=0`, zero stderr,
+`verify_ok=true`). `mimalloc` probe failed explicitly:
+`allocator 'mimalloc' is not loadable (tried 3 library names): libmimalloc.so: cannot open shared object file`.
+Allocator versions: glibc 2.44, jemalloc 5.4.0, gperftools 2.19.3 tcmalloc /
+tcmalloc-minimal (`libtcmalloc*.so.4`, package files `.4.6.10`).
+
+- **Profile A (real desktop load, primary)**: 3 replications x 6 allocators = 18 invocations,
+  03:19:54–03:27:34 +0300 (450.7 s total; 24.3–26.0 s per invocation). Options:
+  `--operations 300000 --frag-blocks 4096 --runs 3 --threads 1,2,4,8 --steady-ms 500
+  --steady-warmup-ms 100 --control-ms 100 --steady-threads 1,2,4,8 --steady-workloads all --json`.
+  Order per replication: velocity_p19, velocity_p18, glibc, jemalloc, tcmalloc,
+  tcmalloc-minimal. Desktop apps remained active: Firefox/Isolated Web Co, WebExtensions,
+  opencode, serein, alacritty, Xorg, Utility Process, RDD Process (plus matrix/background
+  processes); no apps closed. Loadavg 1 min median 3.40 (range 1.43–4.15; start 1.43, end
+  3.98); average CPU frequency median 1,261.45 MHz (range 1,075.0–1,800.5); thermal zone
+  median 60.05 °C (55.05–61.05), package median 59.0 °C (55–60); MemAvailable median
+  11,479,512 kB (range 11,221,996–11,501,568), swap free 15,660,344 kB at start; CPU
+  utilization median 44.7% (43.15–45.4); governor `powersave`, `no_turbo=0`, platform
+  profile empty, all cooling devices `cur_state=0`, PSI unavailable (`/proc/pressure/*`
+  absent). All 18 JSONs schema 6, verify_ok=true, zero stderr.
+- **Profile B (lower-background reference, reversed order, NOT isolated)**: 5 replications x
+  6 allocators = 30 invocations, 03:27:37–03:40:28 +0300. Same options; reversed order per
+  replication: tcmalloc-minimal, tcmalloc, jemalloc, glibc, velocity_p18, velocity_p19. Same
+  desktop apps remained running and power settings were unchanged, so this is a
+  lower-background/reversed-order reference, not a quiescent/isolated profile. Loadavg 1 min
+  median 3.705 (range 2.0–5.45; start 4.04, end 4.93); frequency median 1,260.6 MHz (848.3–
+  1,801.0); thermal zone median 60.05 °C (59.05–61.05), package median 59.0 °C (58–60);
+  MemAvailable median 11,484,022 kB (range 11,434,980–11,521,480), swap free 15,660,432 kB
+  at start; CPU utilization median 44.775% (43.09–45.5); same governor/cooling/power
+  settings and PSI unavailable. All 30 JSONs schema 6, verify_ok=true, zero stderr.
+- **16T oversubscribed stress (clearly marked, not a scaling claim)**: 2 replications x 6 =
+  12 invocations, 03:40:29–03:41:17 +0300. Options: `--operations 1000 --frag-blocks 64
+  --runs 1 --threads 1 --steady-ms 300 --steady-warmup-ms 60 --control-ms 50
+  --steady-threads 16 --steady-workloads all --json`; order same as A. Loadavg 1 min median
+  7.525 (range 4.03–8.75; start 4.03, end 8.29); frequency median 1,210.15 MHz (925.6–
+  1,556.9); thermal zone median 62.05 °C (60.05–63.05), package median 60.0 °C (58–61);
+  MemAvailable median 11,381,726 kB (range 11,361,852–11,457,960); CPU utilization median
+  90.89% (87.85–91.55); same power settings/apps. All 12 JSONs schema 6, verify_ok=true,
+  zero stderr; high spread expected on 4C/8T.
+
+### Standard summary medians (Phase 19 matrix)
+Each cell is the median of per-invocation medians across replications (Profile A 3 reps,
+Profile B 5 reps, 16T 2 reps with 1000 measured ops and 1 run). `1T Mlog/s` is summary logical
+throughput; `reclaim` is Velocity `slab_reclamation_ratio`; `verify` is allocator verify
+status. Velocity summary RSS before/peak/after is 2,992/13,412/2,992 kB in A and B, peak
+VmHWM 13,552 kB (A) / 13,556 kB (B), overloaded 16T 2,288/3,756/2,288 kB, peak 4,640 kB;
+165 slabs (10,813,440 bytes) reclaim to 0 (ratio 1.000), retained 0, cached 256 -> 0 after
+flush, usable overhead 1.0825 (16T: 23 slabs -> 0, cached 28 -> 0, overhead 1.0886). All
+runs share `partial_decommit_supported=false` / `partial_decommit_bytes=0`.
+
+**Profile A**
+
+| Allocator | 1T Mlog/s | malloc P50/95/99 ns | free P50/95/99 ns | realloc P50/95/99 ns | RSS before/peak/after kB | peak VmHWM kB | overhead | reclaim | verify |
+|---|---|---|---|---|---|---|---|---|---|
+| velocity P19 (A/A) | 32.06 | 48/59/88 | 54/61/81 | 39/317/574 | 2992/13412/2992 | 13552 | 1.0825 | 1.000 | true |
+| velocity P18 | 32.45 | 48/59/87 | 54/61/81 | 39/315/555 | 2992/13412/2992 | 13564 | 1.0825 | 1.000 | true |
+| glibc | 11.29 | 109/216/278 | 60/90/117 | 173/410/575 | 10640/10676/10676 | 12436 | 1.0055 | n/a | true |
+| jemalloc | 34.67 | 31/40/103 | 38/47/111 | 71/262/456 | 18628/18904/18904 | 18904 | 1.0825 | n/a | true |
+| tcmalloc | 47.67 | 40/52/73 | 37/42/49 | 43/237/438 | 18900/18904/18904 | 21392 | 1.0704 | n/a | true |
+| tcmalloc-minimal | 49.54 | 39/52/67 | 36/40/44 | 41/233/414 | 18320/18352/18352 | 20852 | 1.0704 | n/a | true |
+
+**Profile B**
+
+| Allocator | 1T Mlog/s | malloc P50/95/99 ns | free P50/95/99 ns | realloc P50/95/99 ns | RSS before/peak/after kB | peak VmHWM kB | overhead | reclaim | verify |
+|---|---|---|---|---|---|---|---|---|---|
+| velocity P19 (A/A) | 32.27 | 48/59/88 | 54/61/80 | 39/309/527 | 2992/13412/2992 | 13556 | 1.0825 | 1.000 | true |
+| velocity P18 | 32.19 | 48/59/87 | 54/61/80 | 39/315/547 | 2992/13412/2992 | 13556 | 1.0825 | 1.000 | true |
+| glibc | 11.30 | 109/215/277 | 60/90/115 | 172/412/569 | 10648/10684/10684 | 12448 | 1.0055 | n/a | true |
+| jemalloc | 34.94 | 31/40/104 | 38/47/112 | 72/260/455 | 18652/18784/18784 | 18824 | 1.0825 | n/a | true |
+| tcmalloc | 47.44 | 40/52/71 | 36/40/44 | 40/238/423 | 18896/18900/18900 | 21392 | 1.0704 | n/a | true |
+| tcmalloc-minimal | 49.20 | 39/52/68 | 36/41/46 | 41/235/413 | 18316/18348/18348 | 20868 | 1.0704 | n/a | true |
+
+**16T oversubscribed stress**
+
+| Allocator | 1T Mlog/s | malloc P50/95/99 ns | free P50/95/99 ns | realloc P50/95/99 ns | RSS before/peak/after kB | peak VmHWM kB | overhead | reclaim | verify |
+|---|---|---|---|---|---|---|---|---|---|
+| velocity P19 (A/A) | 6.13 | 93/27624/37932 | 78/106/158 | 64/666/2962 | 2288/3756/2288 | 4640 | 1.0886 | 1.000 | true |
+| velocity P18 | 5.99 | 98/33356/39833 | 79/108/176 | 64/580/3072 | 2288/3756/2288 | 4640 | 1.0886 | 1.000 | true |
+| glibc | 4.09 | 172/388/2428 | 93/140/168 | 393/1755/3183 | 3314/3314/3314 | 3314 | 1.0068 | n/a | true |
+| jemalloc | 7.49 | 40/152/2860 | 51/144/170 | 104/616/2881 | 6420/6420/6420 | 6420 | 1.0886 | n/a | true |
+| tcmalloc | 11.78 | 64/360/908 | 51/61/72 | 59/616/2517 | 10102/10102/10102 | 10102 | 1.0744 | n/a | true |
+| tcmalloc-minimal | 14.03 | 56/331/812 | 48/54/68 | 63/570/2142 | 9600/9600/9600 | 9600 | 1.0744 | n/a | true |
+
+Velocity P19 vs P18 standard summary differences are an A/A control: A 32.06 vs 32.45 Mlog/s
+(-1.2%), B 32.27 vs 32.19 (+0.2%), 16T 6.13 vs 5.99 (36.3% vs 15.3% max spread); latencies
+match within 1–3 ns P50/P95 and within run spread for P99/realloc; RSS/reclamation identical.
+Max per-invocation spread across the three standard summary throughput/phase metrics was
+11.5% (A), 12.5% (B), 36.3% (16T) for P19 (P18: 11.5%/7.7%/15.3%). No before/after claim
+smaller than variance is made. Competitors still lead Velocity in raw standard throughput
+and latency (tcmalloc-minimal 49.54M A, 49.20M B, 14.03M 16T; glibc trails Velocity on 1T
+throughput but has lower usable overhead and retains ~10.6 MB RSS after free). Velocity's
+RSS return (2,992 kB after flush, all 165 slabs reclaimed) is the clearest structural
+advantage; it remains a microbenchmark advantage, not an application claim.
+
+### Phase 19 scaling and schema-5 contention medians (allocator calls/s, millions)
+Same harness/JSON fields as Phase 18; values are medians across reps; `scaling` is
+1T/2T/4T/8T, each contention cell is 1T/2T/4T/8T. These phases include harness/ring/
+barrier/scheduler costs (see controls) and are retained for continuity with Phase 18.
+
+**Profile A**
+
+| Allocator | scaling 1T/2T/4T/8T Mcalls/s | hot_small_class | hot_small_classes | cross_thread_free | batched_handoff | remote_free_exchange | thread_churn |
+|---|---|---|---|---|---|---|---|
+| velocity P19 (A/A) | 26.49/33.63/60.56/102.58 | 60.52/119.59/150.86/294.60 | 58.31/71.51/99.23/162.69 | 44.69/9.73/19.69/34.25 | 47.86/52.99/46.68/56.35 | 36.16/16.01/15.03/17.07 | 6.20/7.50/8.50/9.15 |
+| velocity P18 | 26.85/41.53/61.66/92.90 | 60.43/117.76/150.75/298.10 | 58.11/65.37/103.50/142.94 | 44.91/10.35/19.50/33.97 | 47.45/40.30/45.84/55.57 | 35.96/15.94/15.69/17.92 | 6.14/7.50/8.54/9.18 |
+| glibc | 10.40/21.11/32.04/41.47 | 160.00/320.01/472.12/662.23 | 165.27/326.09/398.60/598.40 | 104.37/12.24/22.36/35.13 | 136.17/24.41/32.20/52.92 | 125.70/23.54/36.28/46.85 | 25.02/37.29/50.56/16.21 |
+| jemalloc | 30.23/61.42/73.01/131.55 | 200.87/399.80/351.38/680.15 | 106.75/211.30/311.68/428.36 | 82.89/14.10/32.10/60.92 | 120.57/39.28/63.81/82.35 | 75.05/30.57/53.45/82.12 | 9.00/16.75/23.67/27.86 |
+| tcmalloc | 42.27/85.51/102.58/181.37 | 199.99/381.75/366.81/646.79 | 146.67/287.92/315.82/535.75 | 90.77/13.26/26.36/46.76 | 121.77/27.28/50.16/58.96 | 106.38/24.89/48.08/57.60 | 24.59/33.39/47.39/50.01 |
+| tcmalloc-minimal | 45.07/87.52/106.05/181.27 | 212.29/421.85/428.48/699.86 | 147.86/291.18/318.45/500.46 | 97.29/13.45/25.00/48.91 | 126.07/27.43/50.84/86.98 | 115.05/23.83/42.18/58.33 | 22.68/35.38/48.24/49.59 |
+
+**Profile B**
+
+| Allocator | scaling 1T/2T/4T/8T Mcalls/s | hot_small_class | hot_small_classes | cross_thread_free | batched_handoff | remote_free_exchange | thread_churn |
+|---|---|---|---|---|---|---|---|
+| velocity P19 (A/A) | 27.38/33.43/67.60/101.66 | 60.37/120.72/150.99/295.83 | 58.23/66.29/97.12/150.65 | 44.93/10.61/20.04/32.30 | 47.68/24.42/43.32/55.62 | 36.01/15.42/14.86/17.44 | 6.23/7.52/8.32/9.14 |
+| velocity P18 | 26.76/33.81/60.83/95.94 | 60.42/120.26/149.93/279.44 | 58.26/71.45/104.61/139.80 | 44.91/11.37/19.76/34.43 | 47.45/44.65/39.50/56.70 | 36.08/15.46/15.02/17.44 | 6.18/7.59/8.54/9.15 |
+| glibc | 10.39/16.33/30.27/41.82 | 161.72/320.10/467.40/849.71 | 164.59/209.07/397.99/556.87 | 107.48/14.84/22.32/33.96 | 135.11/24.12/39.04/47.53 | 126.51/23.52/36.56/47.54 | 25.35/37.03/51.79/16.54 |
+| jemalloc | 30.75/35.77/76.72/138.20 | 200.54/393.05/347.10/561.11 | 108.79/211.29/315.38/426.25 | 86.95/27.85/28.45/52.98 | 119.11/38.18/63.34/101.68 | 74.93/29.47/53.36/80.71 | 8.69/15.50/23.56/27.71 |
+| tcmalloc | 43.35/84.80/104.79/182.95 | 199.28/399.37/375.06/530.27 | 145.99/169.70/315.31/529.61 | 92.08/13.50/25.20/45.04 | 122.01/27.41/48.94/86.01 | 107.02/78.12/45.62/56.78 | 22.56/30.31/48.05/50.46 |
+| tcmalloc-minimal | 45.09/82.41/106.45/185.71 | 209.61/419.57/427.73/755.43 | 146.57/292.61/284.21/460.53 | 98.33/13.28/25.40/45.89 | 130.87/27.24/51.15/88.73 | 114.73/24.02/49.24/58.24 | 22.51/28.59/48.76/50.73 |
+
+### Steady-state workload medians (allocator calls/s, millions; Profile A / Profile B)
+Each entry is `Profile A / Profile B` medians across reps, 500 ms measured after 100 ms
+warm-up per workload/thread count. Results are shown for all 9 workloads x 6 allocators x
+threads 1/2/4/8. Spread for velocity_p19 across A/B reps had max values: same_thread_mixed
+20.2% (B 4T), multi_class_mix 14.0% (A 4T), sustained_pressure 17.4% (B 4T),
+class_cache_cycle 38.6% (B 4T), mpmc_handoff_balanced 13.4% (B 2T),
+remote_free_exchange_sustained 14.1% (B 8T), pc_imbalance_producers 14.1% (B 2T),
+pc_imbalance_consumers 17.1% (B 4T), thread_churn_sustained 10.4% (B 1T); competitor
+class_cache_cycle and MPMC spreads were larger (up to 63.5% for velocity P18 class_cache_cycle
+B 4T). No claim below spread is made.
+
+**same_thread_mixed** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 44.98 / 44.76 | 83.43 / 83.44 | 162.92 / 162.48 | 197.37 / 196.54 |
+| velocity P18 | 44.43 / 44.75 | 83.79 / 84.06 | 162.29 / 160.97 | 197.23 / 195.97 |
+| glibc | 19.81 / 20.11 | 39.25 / 39.78 | 73.99 / 77.74 | 73.86 / 74.21 |
+| jemalloc | 51.53 / 50.23 | 100.09 / 101.90 | 196.50 / 198.52 | 213.82 / 211.42 |
+| tcmalloc | 71.37 / 71.51 | 136.65 / 138.21 | 264.40 / 262.85 | 311.66 / 318.54 |
+| tcmalloc-minimal | 73.44 / 73.87 | 142.48 / 143.12 | 274.14 / 275.98 | 328.58 / 330.61 |
+
+**multi_class_mix** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 49.30 / 48.86 | 82.76 / 83.32 | 154.02 / 159.38 | 203.72 / 202.65 |
+| velocity P18 | 48.81 / 48.93 | 82.50 / 83.95 | 156.34 / 162.13 | 205.60 / 199.97 |
+| glibc | 42.96 / 43.32 | 83.11 / 82.23 | 168.26 / 168.52 | 146.37 / 146.87 |
+| jemalloc | 61.93 / 61.92 | 122.31 / 125.54 | 240.91 / 242.85 | 269.06 / 265.56 |
+| tcmalloc | 94.25 / 94.44 | 182.43 / 183.01 | 349.66 / 349.61 | 391.46 / 408.41 |
+| tcmalloc-minimal | 98.80 / 98.98 | 191.83 / 190.89 | 367.46 / 364.56 | 421.13 / 414.72 |
+
+**sustained_pressure** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 54.78 / 54.77 | 102.92 / 103.74 | 203.63 / 189.72 | 228.31 / 229.48 |
+| velocity P18 | 54.30 / 54.30 | 103.11 / 101.94 | 204.26 / 200.71 | 230.78 / 228.42 |
+| glibc | 32.67 / 32.95 | 65.54 / 65.45 | 127.11 / 128.33 | 117.97 / 117.35 |
+| jemalloc | 94.70 / 93.26 | 188.15 / 183.98 | 361.72 / 354.69 | 418.70 / 410.03 |
+| tcmalloc | 112.90 / 114.02 | 220.21 / 221.45 | 433.04 / 427.73 | 466.61 / 479.84 |
+| tcmalloc-minimal | 116.98 / 115.91 | 229.02 / 226.58 | 440.50 / 432.30 | 505.01 / 500.25 |
+
+**class_cache_cycle** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 7.11 / 7.20 | 15.19 / 15.64 | 23.24 / 22.79 | 20.49 / 21.36 |
+| velocity P18 | 7.22 / 7.18 | 15.66 / 15.50 | 22.61 / 17.41 | 17.41 / 23.11 |
+| glibc | 38.03 / 38.03 | 72.21 / 72.29 | 138.14 / 137.71 | 143.52 / 149.17 |
+| jemalloc | 26.69 / 26.87 | 53.07 / 51.89 | 99.30 / 102.20 | 105.19 / 104.93 |
+| tcmalloc | 119.40 / 118.54 | 124.64 / 124.20 | 180.62 / 184.88 | 318.13 / 314.78 |
+| tcmalloc-minimal | 118.98 / 121.03 | 124.78 / 127.97 | 181.26 / 180.14 | 321.90 / 315.97 |
+
+**mpmc_handoff_balanced** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 49.64 / 49.03 | 12.79 / 12.65 | 14.76 / 15.05 | 20.16 / 20.16 |
+| velocity P18 | 49.74 / 49.22 | 12.23 / 12.39 | 15.02 / 14.95 | 20.01 / 20.15 |
+| glibc | 125.23 / 126.16 | 3.24 / 3.23 | 5.37 / 5.42 | 8.36 / 8.18 |
+| jemalloc | 105.65 / 105.75 | 22.67 / 22.35 | 59.69 / 58.20 | 58.71 / 59.00 |
+| tcmalloc | 111.93 / 114.38 | 13.14 / 13.71 | 14.57 / 14.51 | 17.59 / 17.66 |
+| tcmalloc-minimal | 120.05 / 119.55 | 12.70 / 12.70 | 14.33 / 14.54 | 17.91 / 17.83 |
+
+**remote_free_exchange_sustained** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 36.00 / 36.02 | 11.40 / 11.50 | 11.62 / 11.62 | 9.85 / 10.64 |
+| velocity P18 | 36.00 / 35.91 | 11.54 / 11.63 | 11.42 / 10.70 | 10.60 / 10.63 |
+| glibc | 103.80 / 102.85 | 30.08 / 30.05 | 51.16 / 48.84 | 59.69 / 59.14 |
+| jemalloc | 65.84 / 64.22 | 34.29 / 34.80 | 63.18 / 65.90 | 87.39 / 83.33 |
+| tcmalloc | 114.74 / 115.02 | 33.14 / 33.32 | 52.67 / 53.50 | 70.28 / 69.31 |
+| tcmalloc-minimal | 119.08 / 117.76 | 32.25 / 34.14 | 53.66 / 51.62 | 69.69 / 69.77 |
+
+**pc_imbalance_producers** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 49.28 / 49.62 | 12.66 / 12.75 | 15.06 / 15.28 | 14.77 / 14.77 |
+| velocity P18 | 49.62 / 49.48 | 12.04 / 12.67 | 15.64 / 15.36 | 14.96 / 14.78 |
+| glibc | 125.79 / 126.46 | 3.24 / 3.28 | 6.10 / 6.23 | 9.72 / 8.79 |
+| jemalloc | 103.83 / 107.65 | 22.19 / 21.48 | 28.51 / 28.17 | 22.66 / 22.23 |
+| tcmalloc | 110.21 / 112.37 | 12.93 / 13.09 | 12.59 / 12.72 | 16.19 / 16.17 |
+| tcmalloc-minimal | 118.25 / 119.59 | 12.40 / 13.03 | 12.81 / 12.75 | 16.86 / 15.93 |
+
+**pc_imbalance_consumers** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 49.70 / 49.07 | 12.47 / 12.30 | 15.58 / 15.24 | 12.43 / 12.89 |
+| velocity P18 | 49.82 / 49.23 | 13.38 / 12.56 | 15.52 / 15.34 | 12.09 / 12.51 |
+| glibc | 122.49 / 124.78 | 3.09 / 3.22 | 3.06 / 2.92 | 2.56 / 2.56 |
+| jemalloc | 108.19 / 108.23 | 21.94 / 22.54 | 27.44 / 28.02 | 18.67 / 18.48 |
+| tcmalloc | 114.60 / 114.15 | 12.97 / 12.73 | 17.11 / 17.86 | 13.04 / 13.21 |
+| tcmalloc-minimal | 118.92 / 119.37 | 13.32 / 12.72 | 17.73 / 17.74 | 13.36 / 13.28 |
+
+**thread_churn_sustained** (M allocator calls/s; Profile A / Profile B)
+
+| Allocator | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| velocity P19 (A/A) | 1.68 / 1.66 | 2.76 / 2.75 | 3.66 / 3.65 | 4.08 / 4.05 |
+| velocity P18 | 1.57 / 1.63 | 2.76 / 2.76 | 3.63 / 3.63 | 4.06 / 4.07 |
+| glibc | 13.32 / 12.81 | 16.03 / 15.95 | 21.19 / 20.88 | 10.74 / 10.71 |
+| jemalloc | 5.58 / 5.59 | 7.69 / 7.75 | 12.12 / 12.17 | 8.93 / 9.12 |
+| tcmalloc | 14.55 / 14.25 | 13.42 / 13.36 | 14.45 / 14.70 | 15.57 / 15.86 |
+| tcmalloc-minimal | 13.75 / 14.61 | 13.42 / 13.48 | 13.79 / 14.22 | 15.82 / 15.30 |
+
+### 16T oversubscribed stress steady results (M allocator calls/s)
+Single table for the 16T-only run (2 reps, 300 ms measured after 60 ms warm-up; 4C/8T
+host, therefore oversubscribed and noisy). These are not scaling claims.
+
+| Workload | velocity P19 (A/A) | velocity P18 | glibc | jemalloc | tcmalloc | tcmalloc-minimal |
+|---|---|---|---|---|---|---|
+| same_thread_mixed | 191.62 | 189.27 | 86.61 | 213.12 | 318.60 | 326.40 |
+| multi_class_mix | 202.02 | 201.01 | 160.48 | 264.77 | 394.86 | 397.52 |
+| sustained_pressure | 216.62 | 218.58 | 126.77 | 427.06 | 474.14 | 476.10 |
+| class_cache_cycle | 22.26 | 22.46 | 149.26 | 105.31 | 443.67 | 456.23 |
+| mpmc_handoff_balanced | 20.11 | 18.52 | 9.25 | 57.91 | 10.82 | 10.45 |
+| remote_free_exchange_sustained | 22.83 | 22.90 | 60.81 | 88.57 | 74.50 | 75.24 |
+| pc_imbalance_producers | 14.33 | 14.72 | 9.01 | 20.58 | 16.38 | 16.38 |
+| pc_imbalance_consumers | 11.31 | 10.55 | 2.59 | 17.86 | 13.41 | 13.41 |
+| thread_churn_sustained | 4.47 | 4.47 | 12.49 | 13.19 | 15.20 | 15.09 |
+
+### Harness-control medians (ns per coordination operation)
+Controls contain no allocator calls and are shown as bounds on harness/coordination cost;
+`auto_subtracted` is false in every JSON output.
+
+**Profile A**
+
+| Control | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| same_thread_metadata_only | 3.61 | 2.05 | 1.21 | 0.81 |
+| mpmc_queue_only | 3.36 | 10.04 | 6.80 | 9.78 |
+| exchange_barrier_only | 2.06 | 3.38 | 3.15 | 2.42 |
+| thread_churn_create_join | 24390.51 | 20909.23 | 19603.21 | 27324.50 |
+
+**Profile B**
+
+| Control | 1T | 2T | 4T | 8T |
+|---|---|---|---|---|
+| same_thread_metadata_only | 3.62 | 2.05 | 1.16 | 0.83 |
+| mpmc_queue_only | 3.36 | 8.82 | 9.44 | 10.57 |
+| exchange_barrier_only | 2.06 | 3.43 | 3.18 | 2.44 |
+| thread_churn_create_join | 23621.96 | 21055.69 | 19775.46 | 27267.04 |
+
+**16T**
+
+| Control | 16T |
+|---|---|
+| same_thread_metadata_only | 0.86 |
+| mpmc_queue_only | 9.31 |
+| exchange_barrier_only | 2.71 |
+| thread_churn_create_join | 30350.84 |
+
+The metadata-only control is 0.8–3.6 ns per operation, while sustained same-thread
+workloads spend roughly 22–29 ns per allocator call at 1T; the harness logic is therefore a
+small part of those cases, but it does not represent allocator lock/TLB/cache effects.
+Queue-only (3.4–10.6 ns) and barrier-only (2.1–3.4 ns) controls are a material fraction of
+the MPMC/exchange per-call times (for example ~10–35% in order of magnitude at 2–8T) and
+confirm that those workloads are partly coordination-bound; they still omit memory traffic,
+branch/cache effects and contention on allocator locks. Thread create/join alone costs
+~20–30 µs per thread, explaining the low thread-churn rates and preventing attribution of
+all churn cost to the allocator. These controls are never subtracted automatically and no
+claim is made that subtracting them yields allocator-only time.
+
+### Allocation-side and contention attribution (diagnostic counters)
+An instrumented disposable copy of the allocator/benchmark (outside the committed tree;
+`/tmp/opencode/diag/`) emitted internal event counters for one run of each steady workload at
+1/2/4/8T. These are relative diagnostic counts, not normalized rates and not part of the
+shipped API; they identify which Velocity paths were active:
+
+- **Same-thread, multi-class and sustained-pressure workloads**: TLS cache hits dominate
+  (`pop_hit` ~0.85–1.30 M counter events per diagnostic run); class locks are comparatively
+  rare (~0.5–15 k, contended 0–1,820) while cache-lock events are ~1.5–2.6 M. The measured
+  cost is therefore mainly the per-op TLS-cache lock/bookkeeping and block marking/checking
+  plus the selected size classes, not shared class contention. Velocity remains behind
+  tcmalloc/jemalloc in these absolute rates, but there is no evidence here for a shared
+  class-lock fix to those workloads.
+- **`class_cache_cycle`**: per-thread cache capacity is deliberately exceeded and drained.
+  At 1T, `push_full` and same-thread overflow (`same_ov`) are ~169.5 k events, class locks
+  ~341 k, and slab create/reclaim 1,773 each; at 4T class locks are ~525 k with ~61.4 k
+  contended and slab create/reclaim 449, and at 8T ~480 k class locks with ~103.8 k contended
+  (about 22%) and 184 slab create/reclaim. This is a genuine Velocity-owned bottleneck on
+  the class lock/global free-list/slab-transition path: Velocity's 7.1–23 M calls/s is far
+  below glibc/jemalloc/tcmalloc (26–322 M in the table). The 8T/16T results also have high
+  spread (up to 38.6% for Velocity in A/B; larger for some competitors).
+- **MPMC handoff, remote-free exchange and producer/consumer imbalance**: consumer-side
+  cache hits are zero in the diagnostic counters (`pop_hit=0`); allocations made after
+  handoff therefore take the allocation-miss/global path rather than a TLS hit. Remote frees
+  fill and overflow caches (`remote_ov` ~17–47 k, `remote_flush_blocks` ~278–749 k depending
+  on workload/threads), and class contention is high at 8T (MPMC ~41.2 k, exchange ~41.9 k,
+  P/C producers ~20.8 k, P/C consumers ~8.3 k contended class-lock events). The exchange at
+  8T also shows 347 slab creates/reclaims (vs 57 MPMC and 21 P/C consumers), consistent with
+  churn between global slab free lists and caches. Velocity's exchange throughput falls to
+  ~10–11 M calls/s at 4–8T versus 60–87 M for the comparison allocators, so both
+  allocation-side misses and remote-free overflow/class synchronization are implicated.
+  This is a real allocator-side target, not just harness queue/barrier cost, although the
+  queue/barrier controls show that coordination is also material.
+- **`thread_churn_sustained`**: at 8T the counters show 4,379 flush calls, 36,656 flushed
+  blocks, 6,669 remote overflows and 1,771 slab create/reclaim events, in addition to the
+  ~27 µs create/join control cost. Thread exit/TLS-cache flush and slab reclamation work are
+  a large part of the gap to competitors; the create/join control prevents treating the
+  whole gap as allocator overhead.
+- **Layout/TLS/cache-line contention**: worker argument/slot structures and slots are
+  64-byte/320-byte padded to avoid obvious false sharing, and the controls bound queue and
+  barrier cost, but the diagnostic counters do not measure cache misses, TLB pressure or
+  false sharing directly. No claim of a measured cache-line effect is made.
+  `perf record` sampling remains blocked by `kernel.perf_event_paranoid=2`; `perf stat`
+  works, and PSI is absent.
+
+### Evidence-based optimization decision and rejected deferred-`munmap` candidate
+No allocator optimization was accepted in Phase 19. `src/alloc/alloc.c` is byte-for-byte
+the Phase 18 implementation, so Phase 17/18 gains and all documented semantics/ABI remain
+unchanged; `velocity_p19` vs `velocity_p18` is an A/A control, and every observed A/A
+difference is within run spread. The only new behavior is schema-6 harness/measurement code,
+tests and documentation.
+
+A targeted deferred-`munmap` experiment was implemented in a disposable copy and measured
+with the same static harness in the same profiles. The candidate deferred slab reclamation
+to reduce class-lock/global-list work in contended remote-free exchange. It improved the
+contended 8T exchange rate substantially in Profile A (17.15 vs 9.85 M allocator calls/s
+final; A/B exchange medians 17.15/17.22 vs 9.85/10.64 M) but consistently regressed
+sustained 8T thread churn (Profile A 3.27 vs 4.08 M calls/s, -20%; Profile B 3.00 vs 4.05 M,
+-26%) and did not improve the standard summary (A 31.66 vs 32.06 M, B 31.80 vs 32.27 M);
+the 16T oversubscribed comparison was mixed/noisy and did not show a consistent exchange
+gain. Because it trades one demonstrated workload for a consistent Phase 18 gain and adds
+reclamation-delay lifetime complexity, it was rejected. Restoring only the remote-overflow
+deferral condition did not remove the churn regression. The experiment is archived under
+`/tmp/opencode/p19_final_*_remoteonly_rejected/`; it is not in the repository. Earlier
+rejected designs remain as documented in `TECHNICAL_DECISIONS.md`: class-only spinlocks
+without batching, batch TLS refill, same-thread batch flush, owner-aware
+remote-free-into-allocator-cache, and partial-slab `madvise` (unsafe with current embedded
+metadata/layout).
+
+### Verification on the final Phase 19 tree
+Commands were run after restoring `src/alloc/alloc.c` to Phase 18 bytes; logs are in
+`/tmp/opencode/p19/verify_final/`:
+- GCC Release `-Werror` (`ctest --test-dir build --output-on-failure -j4`): **37/37**.
+- GCC strict Release `-Werror` (`build-strict`): **37/37**.
+- Clang 23.1.7 Release `-Werror` (`build-clang`): **37/37**.
+- ASan/UBSan (`build-asan`, `detect_leaks=0`, `halt_on_error=1`,
+  `verify_asan_link_order=0`): **37/37**; scoped LSan (`detect_leaks=1`, excluding
+  `vulkan_layer_smoke|vulkan_swapchain_smoke|proton_env_preservation`): **34/34**.
+- Clang TSan (`build-tsan`, `halt_on_error=1:second_deadlock_stack=1`):
+  `alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
+  `alloc_bench_steady_smoke`: **4/4**.
+- ASan and TSan steady runs: schema 6, 27 workload entries (9 workloads x 1/2/4T),
+  12 control entries (4 x 1/2/4T), `steady_state.verify_ok=true`, `summary.verify_ok=true`,
+  zero stderr; repeated strict steady smoke: 0/100 failures with schema 6, 18 steady
+  entries and 8 controls at 1/2T.
+- Opt-in shim (`build-shim`, `-DVELOCITY_BUILD_MEMORY_SHIM=ON`): **38/38**;
+  `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh`: rc=0
+  (`allocator steady-state benchmark test passed`; `memory-eval CLI test passed`).
+- `git diff --check`: rc=0. New allocator multi-class concurrent flow test is included in
+  `alloc_unit`; new `alloc_bench_steady_smoke` is a CTest entry and in the CI TSan regex.
+- `mimalloc` probe failed explicitly on this host (`libmimalloc.so` not present); `perf
+  record` unavailable due to `perf_event_paranoid=2`; `/proc/pressure/*` absent; desktop
+  apps were left running and power configuration unchanged.
+
+### Phase 19 limitations and conclusions
+- Conditions are synthetic host microbenchmarks on a real, non-isolated desktop with active
+  applications (Profile A primary; Profile B reversed-order lower-background reference is
+  **not** isolated/quiescent). Load average, CPU frequency/temperature, memory pressure
+  availability and power settings are recorded above; PSI is absent.
+- Final matrix uses identical statically linked harness binaries to avoid the CMake
+  shared-library `libvelocityalloc.so` linkage artifact (~17% per-call overhead observed
+  against static comparison binaries). This is a measurement artifact, separate from
+  allocator behavior, and is disclosed here; CMake-built binaries were used for functional/
+  sanitizer tests.
+- 16T is oversubscribed on the 4C/8T host and not a scaling claim; 16T maximum spread for
+  Velocity P19 was 36.3%. Several detailed workloads have spread >10% (up to 38.6% for
+  class_cache_cycle); no success claim smaller than observed variance is made.
+- No partial-slab `madvise` decommit; only fully idle slabs are reclaimed via `munmap`.
+  Full-slab reclamation required flush/thread-exit and returned RSS to baseline after the
+  standard benchmark (Velocity 165 slabs -> 0, ratio 1.000, retained/cached 0).
+- No allocator optimization was accepted in Phase 19; evidence points Phase 20 at
+  allocation-miss/global-path and per-class synchronization overhead in handoff/remote-free
+  workloads, class cache overflow/drain behavior, and thread-exit flush/reclamation cost,
+  with a full correctness/lifetime design before any code change. The RSS-return advantage
+  remains Velocity's clearest structural benefit; no game/application performance claim is
+  made and competitors still lead raw throughput on most workloads.

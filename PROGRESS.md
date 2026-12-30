@@ -473,3 +473,108 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   Recommended Phase 19: longer/steady-state remote-free benchmark workloads and/or targeted
   fast-path/slab lock improvements only if profiling shows allocator-owned cost beyond
   harness noise; evaluate allocation-side misses and multi-class contention conservatively.
+
+## Session 15 — Phase 19: Velocity Memory Steady-State Validation
+- Starting state: `main` at `19ca96f92da02efb1617ca6d151ed494e1f60eb3` (Phase 18), clean
+  tree, ABI v2. Repo path `/home/yuta/İndirilenler/velocity-engine`.
+- Implemented schema 6 as an additive extension over schema 5 in
+  `src/alloc/allocator_bench.c`: preserves every schema-5 field, seed and workload and
+  always emits additive `steady_state` and `harness_control` objects (disabled/empty by
+  default). New options: `--steady-ms` (default 0 disables; positive clamps 10..60000),
+  `--steady-warmup-ms` (default max(10, steady-ms/5) capped at steady-ms),
+  `--steady-threads` (default `--threads`), `--steady-workloads` (names or `all`) and
+  `--control-ms` (0 when steady disabled, otherwise defaults to steady-ms, clamps
+  5..60000). JSON reports actual `steady_state.workload_count` and
+  `harness_control.control_count`.
+- Added nine deterministic sustained workloads: `same_thread_mixed`, `multi_class_mix`,
+  `sustained_pressure`, `class_cache_cycle`, `mpmc_handoff_balanced`,
+  `remote_free_exchange_sustained`, `pc_imbalance_producers`,
+  `pc_imbalance_consumers`, `thread_churn_sustained`. Workers use warm-up + sustained
+  measured time, preallocated communication structures, time checks per burst/retry (64-op
+  same-thread bursts; 64-slot padded Vyukov-style MPMC batch queue with 16-block batches,
+  4 batches/burst, 320-byte slots; 512-op exchange batches with barriers; per-batch
+  barrier coordination for churn). Worker argument structs are 64-byte aligned and
+  allocated via `bench_calloc_aligned`. Content marks, realloc preservation checks,
+  logical-op accounting and `steady_state.verify_ok`/snapshot (zero live/cached/slabs after
+  flush required for Velocity) cover all workloads. Fixed an intermittent exchange hang by
+  using a two-slot `_Atomic int continue_flag[2]` indexed by the alternating buffer.
+- Added four harness-only controls (`same_thread_metadata_only`, `mpmc_queue_only`,
+  `exchange_barrier_only`, `thread_churn_create_join`) that issue no allocator calls and
+  report `auto_subtracted: false`; they bound coordination cost and are never automatically
+  subtracted.
+- Added Phase 19 tests: `test_phase19_multiclass_concurrent_flow` in `tests/test_alloc.c`,
+  `tests/test_alloc_steady.sh` (schema 6 enabled/disabled, 9 workloads x 2 thread counts,
+  4 controls x 2 thread counts, finite rates, zero residual snapshot state), updated
+  `tests/test_memory_eval.sh` assertions to schema 6, added CTest entries and extended the
+  CI TSan regex to `^(alloc_unit|alloc_bench_smoke|alloc_bench_glibc_smoke|alloc_bench_steady_smoke)$`.
+- Evidence-based decision: no allocator optimization accepted. A disposable
+  deferred-`munmap` candidate improved contended 8T remote-free exchange in Profile A
+  (9.85 -> 17.15 M allocator calls/s) but regressed sustained 8T thread churn (4.08 -> 3.27
+  M A; 4.05 -> 3.00 M B) and did not improve standard summary; a remote-overflow-only
+  variant did not fix the churn regression. Rejected and `src/alloc/alloc.c` restored
+  byte-for-byte to Phase 18 (`sha256 31f43072...` = `HEAD:src/alloc/alloc.c`); final matrix
+  uses identical static harness binaries, so `velocity_p19`/`velocity_p18` is an A/A
+  control (sha256 `d55f8fcb...`). Earlier rejected designs remain documented.
+- Diagnostic instrumentation (disposable copy, not shipped) showed: TLS-hit-dominated
+  same-thread/multi-class/pressure workloads have low class-lock contention (cache lock
+  cost dominates); `class_cache_cycle` has ~169k same-thread cache overflows/locks at 1T
+  and ~104k contended class locks at 8T; MPMC/exchange/P-C imbalance consumers have
+  `pop_hit=0` (allocation misses/global path) with heavy remote-overflow flush and class
+  contention (exchange 8T ~42k contended, 347 slab create/reclaim); thread churn has
+  thousands of flushes/slab transitions plus ~27 us create/join control cost. Full
+  attribution and limitations in `BENCHMARK_RESULTS.md`.
+- Final matrix (independent processes, counterbalanced A/B order, 16T clearly marked
+  oversubscribed stress; glibc 2.44, jemalloc 5.4.0, gperftools 2.19.3 tcmalloc/
+  tcmalloc-minimal; mimalloc unavailable):
+  - Profile A real desktop (apps left running): 3 reps x 6 allocators = 18 invocations,
+    03:19:54–03:27:34 +0300; loadavg1 median 3.40, freq median 1,261.45 MHz, TCPU median
+    60.05 C, pkg 59.0 C, MemAvailable median 11,479,512 kB, CPU util median 44.7%,
+    governor powersave/no_turbo=0, PSI absent. All 18 JSONs schema 6, verify_ok=true, zero
+    stderr. Velocity P19 standard 1T 32.06 M logical ops/s, malloc P50/95/99 48/59/88 ns,
+    RSS 2,992/13,412/2,992 kB, 165 slabs -> 0 (ratio 1.000), cached 256 -> 0, verify true;
+    P18 A/A 32.45 M, 48/59/87 ns, same RSS/reclamation. P19/P18 max spread 11.5%.
+  - Profile B reversed-order lower-background reference (NOT isolated/quiescent; same apps
+    and power settings): 5 reps x 6 = 30 invocations, 03:27:37–03:40:28; loadavg1 median
+    3.705, freq median 1,260.6 MHz, TCPU median 60.05 C, MemAvailable median 11,484,022 kB,
+    CPU util median 44.775%. All 30 JSONs schema 6, verify true, zero stderr. P19/P18 1T
+    32.27/32.19 M; max spread 12.5%/7.7%.
+  - 16T oversubscribed stress: 2 reps x 6 = 12 invocations, 03:40:29–03:41:17; loadavg1
+    median 7.525, freq median 1,210.15 MHz, TCPU median 62.05 C, MemAvailable median
+    11,381,726 kB, CPU util median 90.89%; all 12 JSONs schema 6, verify true, zero stderr,
+    high spread (P19 36.3%). No scaling claim.
+  - Steady medians and full competitor tables in `BENCHMARK_RESULTS.md`: Velocity P19 roughly
+    45/83/163/197 M calls/s in same_thread_mixed A (44.98/83.43/162.92/197.37) and
+    49/204 M in multi_class_mix A/8T; class_cache_cycle 7.11/15.19/23.24/20.49 M A (far
+    behind tcmalloc-minimal 118.98/124.78/181.26/321.90); MPMC A 49.64/12.79/14.76/20.16 M;
+    remote exchange A 36.00/11.40/11.62/9.85 M; thread_churn A 1.68/2.76/3.66/4.08 M.
+    P18 A/A is within spread on every steady workload; no before/after claim below variance.
+    Competitors still lead most raw rates; Velocity's RSS return remains its clearest
+    structural advantage.
+  - Harness controls (ns/op, Profile A 1/2/4/8T): metadata 3.61/2.05/1.21/0.81,
+    mpmc_queue 3.36/10.04/6.80/9.78, exchange_barrier 2.06/3.38/3.15/2.42, create_join
+    24390.51/20909.23/19603.21/27324.50; controls are never subtracted.
+- Final verification after allocator restore (logs `/tmp/opencode/p19/verify_final/`):
+  - GCC Release `-Werror` (`build`): 37/37; strict (`build-strict`): 37/37; Clang 23.1.7
+    Release `-Werror` (`build-clang`): 37/37; ASan/UBSan (`build-asan`,
+    detect_leaks=0/halt_on_error=1): 37/37; scoped LSan (`detect_leaks=1`, excluding
+    Vulkan layer/swapchain/Proton env): 34/34.
+  - Clang TSan (`build-tsan`, halt_on_error=1:second_deadlock_stack=1): 4/4
+    (`alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
+    `alloc_bench_steady_smoke`). ASan and TSan steady runs: schema 6, 27 steady entries
+    (9 x 1/2/4T), 12 controls (4 x 1/2/4T), verify_ok true, zero stderr; repeated strict
+    steady smoke 0/100 failures (18 steady entries, 8 controls at 1/2T).
+  - Opt-in shim (`build-shim`): 38/38. `tests/test_alloc_steady.sh` and
+    `tests/test_memory_eval.sh`: rc=0. `git diff --check`: rc=0.
+  - Measurement artifact disclosed: CMake benchmark links `libvelocityalloc.so` as a
+    shared library and incurs ~17% per-call overhead vs static comparison binaries; final
+    matrix uses byte-identical statically linked harness binaries (`bench_p19` ==
+    `bench_p18`) for every allocator. This is a linkage measurement artifact, not an
+    allocator behavior difference.
+- Remaining limitations: Profile B is still non-isolated desktop (apps kept open); PSI
+  absent; `perf record` blocked by `perf_event_paranoid=2`; mimalloc unavailable; 16T
+  oversubscribed/noisy; class_cache_cycle spread up to 38.6%; no partial-slab `madvise`;
+  no allocator optimization accepted. Recommended Phase 20: target allocation-miss/global
+  path and per-class synchronization/cache overflow overhead in handoff/remote-free
+  workloads (and thread-exit flush/reclamation cost) only after a full correctness/lifetime
+  design; keep ABI v2 and Phase 17/18 semantics; continue repeated non-isolated profile
+  comparisons with honest variance reporting.

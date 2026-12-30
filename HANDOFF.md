@@ -2,29 +2,31 @@
 
 ## Current State
 - Phases 0–13 complete; Phase 14 prototype, Phase 15 (Velocity Memory hardening),
-  Phase 16 (Isolated Memory Evaluation), Phase 17 (Velocity Memory performance) and
-  Phase 18 (Velocity Memory cross-thread performance) delivered.
+  Phase 16 (Isolated Memory Evaluation), Phase 17 (Velocity Memory performance),
+  Phase 18 (Velocity Memory cross-thread performance) and Phase 19 (Velocity Memory
+  steady-state validation) delivered.
 - Release candidate version: 0.2.0-rc2. Distribution artifacts built and verified in `dist/`
   (see `RELEASE_CHECKLIST.md`, `dist/SHA256SUMS`).
 - Repository published on GitHub; `main` includes Session 8 URL updates, Session 9 CI fix,
   Session 10 Velocity Memory prototype, Session 11 hardening, Session 12 isolated memory
-  evaluation, Session 13 Phase 17 performance work, and Session 14 Phase 18 cross-thread
-  performance work (check `git log -1` for the current commit).
-- Release, strict `-Werror`, GCC/Clang and ASan/UBSan: 36/36 tests pass. Scoped LSan core/CLI:
-  33/33 pass. Clang TSan allocator coverage (`VELOCITY_ENABLE_TSAN=ON`): `alloc_unit` +
-  `alloc_bench_smoke` 2/2 pass. Opt-in shim build: 37/37 (experimental, never
-  installed/auto-loaded).
+  evaluation, Session 13 Phase 17 performance work, Session 14 Phase 18 cross-thread
+  performance work, and Session 15 Phase 19 steady-state validation (check `git log -1`
+  for the current commit).
+- Release, strict `-Werror`, GCC/Clang and ASan/UBSan: 37/37 tests pass. Scoped LSan
+  core/CLI: 34/34 pass. Clang TSan allocator coverage (`VELOCITY_ENABLE_TSAN=ON`):
+  `alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
+  `alloc_bench_steady_smoke` 4/4 pass. Opt-in shim build: 38/38 (experimental, never
+  installed/auto-loaded). ASan/TSan steady runs report schema 6, 27 workload entries and
+  12 controls with verify_ok=true and zero stderr.
 - `BENCHMARK_RESULTS.md` includes Phase 11/12 overhead, stability, real Vulkan intervals,
   Phase 14/15 standalone Velocity Memory microbenchmarks, Phase 16 isolated child-process
-  allocator evaluation (latency/throughput/scaling/RSS/reclamation across glibc, velocity,
-  jemalloc, tcmalloc, tcmalloc-minimal), Phase 17 before/after performance results
-  (velocity single-thread 14.57M -> 27.08M logical ops/s inv 1, 8T scaling 0.78x -> 3.02x
-  inv 1 / 2.83x inv 2, schema v4 contention + scaling efficiency, RSS/reclamation), and
-  Phase 18 schema-v5 cross-thread results in both profile A (real desktop load, 3 reps) and
-  profile B (reversed-order lower-background reference, 5 reps) against glibc/jemalloc/
-  tcmalloc/tcmalloc-minimal, including isolated producer/consumer perf evidence and
-  limitations (remote_free_exchange +12–30%, thread_churn +37–44% medians; standard 1T
-  ~1.4% token cost; mimalloc unavailable; perf record blocked).
+  allocator evaluation, Phase 17 before/after performance results, Phase 18 schema-v5
+  cross-thread results (profile A 3 reps / profile B 5 reps; remote_free_exchange +12–30%,
+  thread_churn +37–44%), and Phase 19 schema-6 steady-state validation (9 sustained
+  workloads, 4 harness-only controls, diagnostic attribution, profile A 3 reps / profile B
+  5 reps reversed-order non-isolated reference, 16T oversubscribed stress, rejected
+  deferred-`munmap` experiment, no accepted allocator optimization; Velocity code remains
+  byte-identical to Phase 18).
 - Decision: RELEASE CANDIDATE READY for validated x86_64 Linux Intel/Mesa/ANV environment.
 - Pending hardware validation (unclaimed): AMD/NVIDIA, real Proton D3D game, non-x86_64.
 
@@ -34,6 +36,10 @@
 - Release: https://github.com/sptw4488/velocity-engine/releases/tag/v0.2.0-rc2
   (pre-release with source archive, linux-x86_64 archive, SHA256SUMS).
 - CI: GitHub Actions workflow `.github/workflows/ci.yml`.
+  - Phase 18 commit `19ca96f` run `52562800825` passed 8/8 jobs.
+  - Phase 19 extends the allocator TSan regex to include `alloc_bench_glibc_smoke` and
+    `alloc_bench_steady_smoke`; the result/URL for the Phase 19 commit is recorded in the
+    session completion report after push.
   - Run `52552184869` on Phase 17 commit `2ceb6c6` passed 8/8 jobs (including new
     `allocator-tsan` Clang TSan anchored `^(alloc_unit|alloc_bench_smoke)$` and
     `memory-shim` opt-in shim build + 37 tests jobs).
@@ -79,15 +85,19 @@ ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0 ctest --test-dir build-asan
   and `--velocity-memory`/`--no-velocity-memory` CLI override: explicit child-process-only
   allocator evaluation with sanitized env, ELF library validation, timeout/group kill,
   bounded capture and reaping; parent allocator never replaced.
-- `velocity-allocator-bench` (schema v5, additive over v4): warm-up and repeated runs,
+- `velocity-allocator-bench` (schema 6, additive over schema 5): warm-up and repeated runs,
   per-call malloc/free/realloc P50/P95/P99, single-timer-pair throughput, default
-  `--threads 1,2,4,8` scaling with `scaling_efficiency`, deterministic `contention` phase
-  preserving `hot_small_class`/`cross_thread_free` and adding `hot_small_classes`,
-  `batched_handoff`, `remote_free_exchange` and `thread_churn`, `--probe`, timer overhead,
-  usable-overhead fragmentation, per-run RSS/VmHWM, velocity slab-reclamation/retention
-  metrics plus `partial_decommit_supported=false`/`partial_decommit_bytes=0`, optional
-  jemalloc/tcmalloc/tcmalloc-minimal/mimalloc (jemalloc validated preload in isolated
-  child), JSON/human output.
+  `--threads 1,2,4,8` scaling with `scaling_efficiency`, deterministic schema-5
+  `contention` phase (`hot_small_class`/`cross_thread_free`, `hot_small_classes`,
+  `batched_handoff`, `remote_free_exchange`, `thread_churn`), plus additive schema-6
+  `steady_state` (9 time-bounded workloads, warm-up, burst/batch coordination, scaling vs
+  1T/efficiency, snapshot/verify) and `harness_control` (4 allocator-free controls,
+  `auto_subtracted: false`) objects emitted disabled/empty by default. CLI: `--steady-ms`,
+  `--steady-warmup-ms`, `--steady-threads`, `--steady-workloads`, `--control-ms`.
+  Includes `--probe`, timer overhead, usable-overhead fragmentation, per-run RSS/VmHWM,
+  Velocity slab-reclamation/retention metrics plus `partial_decommit_supported=false`/
+  `partial_decommit_bytes=0`, optional jemalloc/tcmalloc/tcmalloc-minimal/mimalloc
+  (jemalloc validated preload in isolated child), JSON/human output.
 - Experimental opt-in shim target `libvelocityalloc_shim.so` (`VELOCITY_BUILD_MEMORY_SHIM=ON`,
   default OFF; never installed/auto-loaded) with self-test; documented as unsuitable as a
   general malloc replacement.
@@ -97,20 +107,26 @@ ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0 ctest --test-dir build-asan
   Phase 17 exhaustive size-class boundaries, cache flush races with concurrent verify, TLS
   destructor burst churn, partial-slab live-hole reclamation safety, 8-thread mixed long
   stress, and Phase 18 A-alloc/B-free/many-alloc-one-free, 4-producer/4-consumer MPMC,
-  remote-free reclamation/thread-exit/flush/verify-churn tests),
-  `alloc_bench_smoke`, `alloc_bench_glibc_smoke`, `real_gl_preload_env_isolation`,
+  remote-free reclamation/thread-exit/flush/verify-churn tests, plus Phase 19 multi-class
+  concurrent alloc/free/remote-free flow test),
+  `alloc_bench_smoke`, `alloc_bench_glibc_smoke`, `alloc_bench_steady_smoke`
+  (`tests/test_alloc_steady.sh`), `real_gl_preload_env_isolation`,
   `glx_smoke`, `egl_smoke`, `vk_swapchain_smoke`, `test_proton_env.sh`,
   `test_install_lifecycle.sh`, `test_stability.sh`, CI workflow in `.github/workflows/ci.yml`.
 
 ## Next Steps (if continuing)
 - Velocity Memory still trails jemalloc/tcmalloc-minimal in raw single-thread latency and
-  throughput and in absolute cross-thread contention; Phase 18's schema v5 profile A/B
-  contention results and partial-slab `madvise` safety rationale are recorded in
-  `BENCHMARK_RESULTS.md` / `KNOWN_ISSUES.md`. Further contention work would need to target
-  ring/handoff-independent remote-free throughput and larger/longer workloads to reduce
-  short-phase variance; any future partial-slab decommit requires a slab/metadata layout
-  change (out-of-band metadata, side free lists, and safe non-cached page sets) with new
-  tests.
+  throughput and in absolute cross-thread contention. Phase 19 diagnostics point at
+  allocation-miss/global-path and per-class synchronization in MPMC/remote-free handoff
+  workloads, same-thread cache overflow/drain (`class_cache_cycle`), and thread-exit
+  flush/reclamation cost (`thread_churn`), while same-thread metadata/TLS-cache cost is
+  mostly lock/bookkeeping rather than shared class contention. Any Phase 20 optimization
+  should start with a full correctness/lifetime design preserving ABI v2, cap-16 ownership,
+  flush/reclamation and snapshot/verify semantics, and must not trade away Phase 17/18
+  gains (the deferred-`munmap` candidate was rejected for exactly that tradeoff). Keep
+  profile B described honestly as non-isolated; PSI absent, `perf record` blocked,
+  mimalloc unavailable and 16T oversubscribed on this host. Partial-slab `madvise` still
+  requires a slab/metadata layout redesign with new tests.
 - Investigate glibc-compatible shim edge cases only if an isolated evaluation need remains;
   keep the shim experimental, uninstalled and never auto-injected.
 - Acquire AMD/NVIDIA hardware and real Proton game workload for pending validation.

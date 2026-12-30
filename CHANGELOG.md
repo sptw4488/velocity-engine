@@ -2,7 +2,7 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
-## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation, Phase 17 performance + Phase 18 cross-thread performance
+## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation, Phase 17 performance + Phase 18 cross-thread performance + Phase 19 steady-state validation
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
   `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), locked per-thread free
@@ -82,6 +82,53 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
     gain, ring collapse unchanged); batch TLS refill, same-thread batch flush and
     owner-aware remote-free-into-allocator-cache (change documented semantics/lifetimes);
     partial-slab `madvise` remains unimplemented for safety reasons.
+- Phase 19 Velocity Memory steady-state validation:
+  - `velocity-allocator-bench` schema 6 (additive over schema 5): preserves all schema-5
+    fields/workloads/seeds and always emits additive `steady_state` and `harness_control`
+    objects (disabled/empty by default). New CLI options `--steady-ms`,
+    `--steady-warmup-ms`, `--steady-threads`, `--steady-workloads` and `--control-ms`;
+    actual workload/control counts are emitted.
+  - Nine deterministic sustained workloads with warm-up + time-bounded measurement:
+    `same_thread_mixed`, `multi_class_mix`, `sustained_pressure`,
+    `class_cache_cycle`, `mpmc_handoff_balanced`, `remote_free_exchange_sustained`,
+    `pc_imbalance_producers`, `pc_imbalance_consumers`, `thread_churn_sustained`.
+    Preallocated 64-byte-aligned worker args, 64-op same-thread bursts, padded 256-slot
+    Vyukov-style MPMC batch queue (16-block batches, 320-byte slots), 512-op barrier
+    exchange rounds, content marks, realloc preservation checks, logical-op accounting,
+    scaling vs 1T/efficiency, schema-6 snapshot/verify (Velocity requires zero live/
+    cached/current slabs after flush). Two-slot continue flag fixes intermittent exchange
+    hang.
+  - Four allocator-free harness controls (`same_thread_metadata_only`, `mpmc_queue_only`,
+    `exchange_barrier_only`, `thread_churn_create_join`) with `auto_subtracted: false`;
+    documented as partial coordination bounds, never automatically subtracted.
+  - Tests: `test_phase19_multiclass_concurrent_flow` in `tests/test_alloc.c`;
+    `tests/test_alloc_steady.sh` schema-6 enabled/disabled, 9 workloads x 2 thread counts,
+    4 controls x 2 counts, finite rates and zero residual snapshot state; added CTest
+    `alloc_bench_steady_smoke`; `tests/test_memory_eval.sh` asserts schema 6; CI TSan regex
+    extended to `^(alloc_unit|alloc_bench_smoke|alloc_bench_glibc_smoke|alloc_bench_steady_smoke)$`.
+  - Allocation-side/contention attribution from disposable diagnostic counters: TLS-hit
+    same-thread/multi-class/pressure workloads are cache-lock/bookkeeping dominated;
+    `class_cache_cycle` has heavy same-thread cache overflow and contended class locks;
+    MPMC/exchange/P-C imbalance consumers have `pop_hit=0` allocation misses with heavy
+    remote-overflow flushing and class contention; thread churn adds create/join and
+    slab-transition/flush cost.
+  - No allocator optimization accepted: a deferred-`munmap` candidate improved Profile A
+    8T remote-free exchange (9.85 -> 17.15 M calls/s) but regressed 8T thread churn ~20%
+    (A) / ~26% (B) and did not improve standard summary; a remote-only deferral variant did
+    not remove the regression. `src/alloc/alloc.c` was restored byte-for-byte to Phase 18;
+    final static harness binaries are byte-identical (`velocity_p19`/`velocity_p18` A/A).
+    Earlier rejected designs remain; partial-slab `madvise` still unimplemented.
+  - Phase 19 profile A (3 reps)/B (5 reps, reversed order, NOT isolated/non-quiescent)/16T
+    oversubscribed stress matrix completed against glibc/jemalloc/tcmalloc/tcmalloc-minimal
+    (mimalloc unavailable); all JSONs schema 6, `verify_ok=true`, zero stderr. Velocity
+    standard RSS 2,992/13,412/2,992 kB, 165 slabs -> 0 (ratio 1.000), cached 256 -> 0;
+    P19/P18 differences are within spread; competitors still lead most raw rates. Full
+    tables/controls/limitations in `BENCHMARK_RESULTS.md`.
+  - Verification: GCC Release `-Werror` 37/37, GCC strict 37/37, Clang 37/37, ASan/UBSan
+    37/37, scoped LSan 34/34, allocator TSan 4/4, opt-in shim 38/38; ASan/TSan steady runs
+    27 entries + 12 controls, verify true/zero stderr; repeated strict steady smoke 0/100
+    failures; `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh` rc=0;
+    `git diff --check` clean.
 
 ### Changed
 - Velocity Memory freed small blocks are cached per thread (cap 16/class) with a spin lock
@@ -102,6 +149,16 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   exist, and historical rc1 checklist status is marked as historical.
 
 ### Verification
+- Phase 19 final tree: GCC Release `-Werror` 37/37, GCC strict 37/37, Clang 23.1.7 37/37,
+  ASan/UBSan 37/37 (`detect_leaks=0`, `halt_on_error=1`), scoped LSan 34/34 (3
+  Vulkan/Proton tests excluded due to third-party `libVkLayer_pacer.so`), Clang TSan 4/4
+  (`alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke`,
+  `alloc_bench_steady_smoke`), opt-in shim 38/38; ASan/TSan steady runs schema 6 with 27
+  workload entries + 12 controls, `verify_ok=true`, zero stderr; repeated strict steady
+  smoke 0/100 failures; `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh` rc=0;
+  `git diff --check` clean. Benchmark profile A/B + 16T medians are recorded in
+  `BENCHMARK_RESULTS.md`; P19 vs P18 is an A/A control within spread and no allocator
+  optimization was accepted.
 - Phase 18 final tree: GCC Release `-Werror` 36/36, GCC strict 36/36, Clang 36/36,
   ASan/UBSan 36/36, scoped LSan 33/33 (3 Vulkan/Proton tests excluded due to third-party
   `libVkLayer_pacer.so`), Clang TSan direct `test_alloc` passed + `alloc_unit`/

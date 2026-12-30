@@ -17,7 +17,20 @@
  *                               (default 1,2,4,8; each 1..32, max 8 entries)
  *   --probe                     tiny load/use probe used by isolated parent
  *                               orchestration; prints JSON when --json
- *   --json                      machine-readable (schema_version 5) output
+ *   --steady-ms N               enable sustained steady-state workloads for
+ *                               N ms per workload/thread count (default 0
+ *                               disables; clamped 10..60000 when > 0)
+ *   --steady-warmup-ms N        steady-state warm-up before each measured
+ *                               steady workload (default max(10, steady_ms/5)
+ *                               capped at steady_ms)
+ *   --steady-threads LIST       comma-separated thread counts for steady
+ *                               workloads (default: same as --threads)
+ *   --steady-workloads LIST     comma-separated steady workload names or
+ *                               "all" (default all)
+ *   --control-ms N              harness-only control workloads for N ms per
+ *                               control/thread count (default: steady_ms when
+ *                               steady is enabled, else 0; clamped 5..60000)
+ *   --json                      machine-readable (schema_version 6) output
  *
  * Workloads are deterministic (fixed seeds and schedule) so runs and
  * allocators see the same sizes/sequence. Latency samples include the
@@ -35,6 +48,20 @@
  * classes), batched_handoff (batched random-size SPSC ring handoff),
  * remote_free_exchange (bulk alloc/remote-free rounds across threads) and
  * thread_churn (repeated create/join waves exiting with populated caches).
+ * Schema 6 is an additive extension of schema 5: every schema-5 field and
+ * workload (including deterministic seeds) is unchanged, and schema 6 adds an
+ * optional `steady_state` object with time-bounded sustained workloads and a
+ * harness-only control workload suite. Steady workloads cover same-thread
+ * mixed alloc/free/realloc, multi-class small/medium/larger sizes, sustained
+ * high-live-set pressure, class cache fill/overflow/drain bursts, balanced
+ * MPMC handoff, bulk remote-free exchange, producer/consumer imbalance in
+ * both directions and sustained thread churn. All coordination structures are
+ * preallocated; barriers are per batch/round, never per operation. Harness
+ * control workloads run the same coordination/RNG/queue/barrier/thread
+ * lifecycle without allocator calls and are reported separately as overhead
+ * estimates, never subtracted automatically from allocator timings. With
+ * `--steady-ms 0` (default) the steady suite is skipped so existing smoke
+ * invocations preserve their runtime while emitting the new disabled object.
  * Prefer separate processes per
  * allocator for isolated comparison (comma-separated mode shares one process
  * and therefore prior retained heap state). VmHWM peak_rss_kb fields are
@@ -71,7 +98,7 @@
 #define BENCH_MAX_RUNS 20
 #define BENCH_MAX_ALLOCATORS 8
 #define BENCH_WORKLOAD_VERSION 1u
-#define BENCH_SCHEMA_VERSION 5u
+#define BENCH_SCHEMA_VERSION 6u
 #define BENCH_MAX_LIVE 512
 #define BENCH_SIZE_MIN 16u
 #define BENCH_SIZE_SPAN 4081u /* sizes 16..4096 inclusive */
@@ -87,6 +114,35 @@
 #define BENCH_EXCHANGE_BATCH 256u
 #define BENCH_CHURN_MAX_CHUNK 8192L
 #define BENCH_CHURN_MIN_WAVES 8u
+#define BENCH_STEADY_WORKLOADS 9u
+#define BENCH_HARNESS_CONTROLS 4u
+#define BENCH_STEADY_MAX_LIVE 1024
+#define BENCH_STEADY_SAME_BURST 64
+#define BENCH_STEADY_MPMC_CAP 256u
+#define BENCH_STEADY_MPMC_BATCH 16u
+#define BENCH_STEADY_MPMC_BURST 4 /* batches per producer/consumer burst */
+#define BENCH_STEADY_EXCHANGE_BATCH 512u
+#define BENCH_STEADY_CACHE_BURST 64u
+#define BENCH_STEADY_CHURN_CHUNK 512L
+
+static const char* const k_steady_workload_names[BENCH_STEADY_WORKLOADS] = {
+    "same_thread_mixed",
+    "multi_class_mix",
+    "sustained_pressure",
+    "class_cache_cycle",
+    "mpmc_handoff_balanced",
+    "remote_free_exchange_sustained",
+    "pc_imbalance_producers",
+    "pc_imbalance_consumers",
+    "thread_churn_sustained",
+};
+
+static const char* const k_harness_control_names[BENCH_HARNESS_CONTROLS] = {
+    "same_thread_metadata_only",
+    "mpmc_queue_only",
+    "exchange_barrier_only",
+    "thread_churn_create_join",
+};
 
 typedef struct alloc_ops {
     const char* name;
@@ -232,6 +288,17 @@ static uint64_t next_rand(uint64_t* state) {
     x ^= x << 17;
     *state = x;
     return x;
+}
+
+static void* bench_calloc_aligned(size_t count, size_t size) {
+    if (count != 0u && size > SIZE_MAX / count) return NULL;
+    size_t total = count * size;
+    if (total == 0u) total = 64u;
+    size_t rounded = (total + 63u) & ~(size_t)63u;
+    void* p = NULL;
+    if (posix_memalign(&p, 64u, rounded) != 0) return NULL;
+    memset(p, 0, rounded);
+    return p;
 }
 
 static uint64_t status_kb(const char* key) {
@@ -662,6 +729,45 @@ typedef struct run_result {
     velocity_alloc_snapshot velocity_end;
 } run_result;
 
+typedef struct steady_summary {
+    int threads;
+    int mode;
+    char workload[40];
+    int producers;
+    int consumers;
+    int serialized_single_thread;
+    int warmup_ms;
+    int duration_ms;
+    uint64_t total_allocator_calls;
+    uint64_t logical_ops;
+    uint64_t elapsed_ns;
+    double allocator_calls_per_sec;
+    double logical_ops_per_sec;
+    double ns_per_allocator_call;
+    double scaling_vs_1_thread;
+    double scaling_efficiency;
+} steady_summary;
+
+typedef struct harness_control_summary {
+    char name[48];
+    int threads;
+    int duration_ms;
+    uint64_t coordination_ops;
+    uint64_t elapsed_ns;
+    double coordination_ops_per_sec;
+    double ns_per_coordination_op;
+} harness_control_summary;
+
+typedef struct steady_config {
+    int enabled;
+    int duration_ms;
+    int warmup_ms;
+    int control_ms;
+    unsigned workload_mask;
+    int thread_counts[BENCH_MAX_THREAD_MODES];
+    int thread_count;
+} steady_config;
+
 typedef struct result_set {
     loaded_alloc alloc;
     long operations;
@@ -677,6 +783,18 @@ typedef struct result_set {
     scaling_summary scaling[BENCH_MAX_THREAD_MODES];
     contention_summary contention[BENCH_CONTENTION_WORKLOADS]
                                  [BENCH_MAX_THREAD_MODES];
+    int steady_enabled;
+    int steady_duration_ms;
+    int steady_warmup_ms;
+    int control_duration_ms;
+    unsigned steady_workload_mask;
+    int steady_thread_count;
+    int steady_threads[BENCH_MAX_THREAD_MODES];
+    steady_summary steady[BENCH_STEADY_WORKLOADS][BENCH_MAX_THREAD_MODES];
+    harness_control_summary control[BENCH_HARNESS_CONTROLS]
+                                   [BENCH_MAX_THREAD_MODES];
+    int steady_verify_ok;
+    velocity_alloc_snapshot steady_snapshot;
 } result_set;
 
 static latency_summary median_latency_summary(const run_result* runs, int n,
@@ -852,11 +970,14 @@ static int execute_scaling(const loaded_alloc* alloc, long operations,
 static int execute_contention(const loaded_alloc* alloc, long operations,
                               const int* thread_counts, int thread_count,
                               result_set* rs);
+static int execute_steady(const loaded_alloc* alloc,
+                          const steady_config* cfg, result_set* rs);
+static int execute_harness_controls(const steady_config* cfg, result_set* rs);
 
 static int execute_runs(const loaded_alloc* alloc, long operations,
                         long frag_blocks, long warmup_operations, int runs,
                         const int* thread_counts, int thread_count,
-                        result_set* rs) {
+                        const steady_config* scfg, result_set* rs) {
     memset(rs, 0, sizeof(*rs));
     rs->thread_count = thread_count;
     for (int i = 0; i < thread_count; ++i) {
@@ -869,6 +990,18 @@ static int execute_runs(const loaded_alloc* alloc, long operations,
     rs->runs = runs;
     rs->timer_resolution_ns = timer_resolution_ns();
     rs->has_velocity = (strcmp(alloc->name, "velocity") == 0);
+    rs->steady_verify_ok = 0;
+    if (scfg) {
+        rs->steady_enabled = scfg->enabled;
+        rs->steady_duration_ms = scfg->enabled ? scfg->duration_ms : 0;
+        rs->steady_warmup_ms = scfg->enabled ? scfg->warmup_ms : 0;
+        rs->control_duration_ms = scfg->control_ms;
+        rs->steady_workload_mask = scfg->workload_mask;
+        rs->steady_thread_count = scfg->thread_count;
+        for (int i = 0; i < scfg->thread_count; ++i) {
+            rs->steady_threads[i] = scfg->thread_counts[i];
+        }
+    }
 
     if (warmup_operations > 0) {
         if (!run_workload(&alloc->ops, warmup_operations, BENCH_WARMUP_SEED,
@@ -971,6 +1104,12 @@ static int execute_runs(const loaded_alloc* alloc, long operations,
                             rs->thread_count, rs)) {
         return 0;
     }
+    if (scfg && scfg->enabled) {
+        if (!execute_steady(alloc, scfg, rs)) return 0;
+    }
+    if (scfg && scfg->control_ms > 0) {
+        if (!execute_harness_controls(scfg, rs)) return 0;
+    }
     return 1;
 }
 
@@ -978,9 +1117,10 @@ typedef struct scaling_gate {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int start;
+    uint64_t deadline_ns;
 } scaling_gate;
 
-typedef struct thread_worker_arg {
+typedef struct __attribute__((aligned(64))) thread_worker_arg {
     const alloc_ops* ops;
     long operations;
     uint64_t seed;
@@ -1018,8 +1158,8 @@ static int execute_scaling(const loaded_alloc* alloc, long operations,
         pthread_t* tids =
             (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
         thread_worker_arg* args =
-            (thread_worker_arg*)calloc((size_t)nt,
-                                       sizeof(thread_worker_arg));
+            (thread_worker_arg*)bench_calloc_aligned((size_t)nt,
+                                                 sizeof(thread_worker_arg));
         if (!tids || !args) {
             free(tids);
             free(args);
@@ -1131,7 +1271,7 @@ typedef struct contention_ring {
     unsigned char pad[48];
 } contention_ring;
 
-typedef struct contention_worker_arg {
+typedef struct __attribute__((aligned(64))) contention_worker_arg {
     const alloc_ops* ops;
     long operations;
     uint64_t seed;
@@ -1343,7 +1483,7 @@ static void* contention_worker(void* arg) {
     return NULL;
 }
 
-typedef struct exchange_worker_arg {
+typedef struct __attribute__((aligned(64))) exchange_worker_arg {
     const alloc_ops* ops;
     long operations;
     uint64_t seed;
@@ -1400,7 +1540,7 @@ static void* exchange_worker(void* arg) {
     return NULL;
 }
 
-typedef struct churn_wave_arg {
+typedef struct __attribute__((aligned(64))) churn_wave_arg {
     const alloc_ops* ops;
     long chunk;
     long capacity;
@@ -1470,7 +1610,7 @@ static int run_thread_churn_case(const loaded_alloc* alloc, long operations,
                               sizeof(struct block));
     pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
     churn_wave_arg* args =
-        (churn_wave_arg*)calloc((size_t)nt, sizeof(churn_wave_arg));
+        (churn_wave_arg*)bench_calloc_aligned((size_t)nt, sizeof(churn_wave_arg));
     if (!blocks || !tids || !args) {
         free(blocks);
         free(tids);
@@ -1595,7 +1735,7 @@ static int execute_contention(const loaded_alloc* alloc, long operations,
                 pthread_t* tids =
                     (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
                 contention_worker_arg* args =
-                    (contention_worker_arg*)calloc(
+                    (contention_worker_arg*)bench_calloc_aligned(
                         (size_t)nt, sizeof(contention_worker_arg));
                 contention_ring* rings =
                     (contention_ring*)calloc((size_t)nt,
@@ -1605,7 +1745,7 @@ static int execute_contention(const loaded_alloc* alloc, long operations,
                 pthread_barrier_t exchange_barrier;
                 int exchange_barrier_ok = 0;
                 if (mode == 4u) {
-                    ex_args = (exchange_worker_arg*)calloc(
+                    ex_args = (exchange_worker_arg*)bench_calloc_aligned(
                         (size_t)nt, sizeof(exchange_worker_arg));
                     exchange_blocks = (struct block*)calloc(
                         (size_t)nt * (size_t)BENCH_EXCHANGE_BATCH,
@@ -1769,6 +1909,1489 @@ static int execute_contention(const loaded_alloc* alloc, long operations,
                 c->threads > 0
                     ? c->scaling_vs_1_thread / (double)c->threads
                     : 0.0;
+        }
+    }
+    return 1;
+}
+
+
+/* ---------- Phase 19 sustained steady-state workloads and harness controls ---------- */
+
+static inline void steady_backoff(unsigned* spins) {
+    if (*spins >= 128u) {
+        sched_yield();
+        *spins = 0u;
+        return;
+    }
+    ++(*spins);
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static uint64_t steady_ms_to_ns(int ms) {
+    return (uint64_t)ms * 1000000ULL;
+}
+
+static int steady_gate_init(scaling_gate* gate) {
+    if (pthread_mutex_init(&gate->mu, NULL) != 0) return 0;
+    if (pthread_cond_init(&gate->cv, NULL) != 0) {
+        pthread_mutex_destroy(&gate->mu);
+        return 0;
+    }
+    gate->start = 0;
+    gate->deadline_ns = 0u;
+    return 1;
+}
+
+static void steady_gate_destroy(scaling_gate* gate) {
+    pthread_cond_destroy(&gate->cv);
+    pthread_mutex_destroy(&gate->mu);
+}
+
+static void steady_gate_release(scaling_gate* gate, uint64_t deadline_ns,
+                                int start) {
+    pthread_mutex_lock(&gate->mu);
+    gate->deadline_ns = deadline_ns;
+    gate->start = start;
+    pthread_cond_broadcast(&gate->cv);
+    pthread_mutex_unlock(&gate->mu);
+}
+
+static void steady_mark_block(struct block* b) {
+    unsigned char* p = (unsigned char*)b->ptr;
+    p[0] = 0x5Au;
+    p[b->size - 1u] = 0xA5u;
+}
+
+static int steady_block_ok(const struct block* b) {
+    if (!b->ptr || b->size < 2u) return 0;
+    const unsigned char* p = (const unsigned char*)b->ptr;
+    return p[0] == 0x5Au && p[b->size - 1u] == 0xA5u;
+}
+
+static inline uint32_t steady_hash(uint32_t phase, int id) {
+    return phase * 2654435761u + (uint32_t)(id + 1) * 2246822519u;
+}
+
+static inline uint32_t steady_range(uint32_t x, uint32_t range) {
+    return (uint32_t)(((uint64_t)x * (uint64_t)range) >> 32);
+}
+
+static inline size_t steady_pick_index(uint32_t phase, size_t live) {
+    uint32_t x = (phase >> 8) & 0xFFFFu;
+    return (size_t)(((uint64_t)x * (uint64_t)live) >> 16);
+}
+
+static const size_t k_steady_multi_sizes[] = {
+    16u,    32u,    48u,    64u,    96u,    128u,   192u,   256u,
+    384u,   512u,   768u,   1024u,  1536u,  2048u,  3072u,  4096u,
+    6144u,  8192u,  12288u, 16384u, 20480u, 24576u, 28672u, 32768u,
+};
+#define STEADY_MULTI_SIZE_COUNT \
+    (sizeof(k_steady_multi_sizes) / sizeof(k_steady_multi_sizes[0]))
+
+static inline size_t steady_schedule_size(int mode, uint32_t phase, int id) {
+    uint32_t h = steady_hash(phase, id);
+    if (mode == 1) {
+        unsigned idx = steady_range(h, (uint32_t)STEADY_MULTI_SIZE_COUNT);
+        return k_steady_multi_sizes[idx];
+    }
+    return (size_t)BENCH_SIZE_MIN + (size_t)steady_range(h, BENCH_SIZE_SPAN);
+}
+
+static inline size_t steady_small_size(uint32_t phase, int id) {
+    return 16u + (size_t)steady_range(steady_hash(phase, id), 497u);
+}
+
+typedef struct __attribute__((aligned(64))) steady_same_arg {
+    const alloc_ops* ops;
+    int mode;
+    int id;
+    int nt;
+    int live_cap;
+    scaling_gate* gate;
+    struct block* blocks;
+    uint64_t calls;
+    uint64_t logical_ops;
+    int ok;
+} steady_same_arg;
+
+static void* steady_same_worker(void* arg) {
+    steady_same_arg* w = (steady_same_arg*)arg;
+    w->ok = 1;
+    w->calls = 0u;
+    w->logical_ops = 0u;
+    if (!contention_wait_gate(w->gate)) {
+        w->ok = 0;
+        return NULL;
+    }
+    uint64_t deadline = w->gate->deadline_ns;
+    uint32_t phase = 0u;
+    size_t cap = (size_t)w->live_cap;
+    struct block* blocks = w->blocks;
+    int ok = 1;
+
+    if (w->mode == 3) {
+        static const size_t cache_sizes[8] = {16u,  32u,  64u,  128u,
+                                              256u, 512u, 1024u, 4096u};
+        while (ok && now_ns() < deadline) {
+            size_t size = cache_sizes[(phase++) & 7u];
+            size_t live = 0u;
+            for (size_t i = 0u; i < BENCH_STEADY_CACHE_BURST; ++i) {
+                void* p = w->ops->malloc_fn(size);
+                ++w->calls;
+                if (!p) {
+                    ok = 0;
+                    break;
+                }
+                blocks[live].ptr = p;
+                blocks[live].size = size;
+                steady_mark_block(&blocks[live]);
+                ++live;
+                ++w->logical_ops;
+            }
+            for (size_t i = 0u; i < live; ++i) {
+                if (!steady_block_ok(&blocks[i])) ok = 0;
+                w->ops->free_fn(blocks[i].ptr);
+                ++w->calls;
+                ++w->logical_ops;
+            }
+        }
+        w->ok = ok;
+        return NULL;
+    }
+
+    if (w->mode == 2) {
+        size_t live = 0u;
+        while (ok && now_ns() < deadline) {
+            for (int burst = 0; burst < BENCH_STEADY_SAME_BURST; ++burst) {
+                uint32_t p = phase++;
+                if (live < cap) {
+                    size_t size = steady_schedule_size(0, p, w->id);
+                    void* ptr = w->ops->malloc_fn(size);
+                    ++w->calls;
+                    if (!ptr) {
+                        ok = 0;
+                        break;
+                    }
+                    blocks[live].ptr = ptr;
+                    blocks[live].size = size;
+                    steady_mark_block(&blocks[live]);
+                    ++live;
+                    ++w->logical_ops;
+                } else {
+                    size_t idx = steady_pick_index(p, live);
+                    if (!steady_block_ok(&blocks[idx])) ok = 0;
+                    w->ops->free_fn(blocks[idx].ptr);
+                    ++w->calls;
+                    blocks[idx] = blocks[--live];
+                    size_t size = steady_schedule_size(0, p, w->id);
+                    void* ptr = w->ops->malloc_fn(size);
+                    ++w->calls;
+                    if (!ptr) {
+                        ok = 0;
+                        break;
+                    }
+                    blocks[live].ptr = ptr;
+                    blocks[live].size = size;
+                    steady_mark_block(&blocks[live]);
+                    ++live;
+                    ++w->logical_ops;
+                }
+            }
+        }
+        for (size_t i = 0u; i < live; ++i) {
+            if (!steady_block_ok(&blocks[i])) ok = 0;
+            w->ops->free_fn(blocks[i].ptr);
+            ++w->calls;
+            ++w->logical_ops;
+        }
+        w->ok = ok;
+        return NULL;
+    }
+
+    size_t live = 0u;
+    while (ok && now_ns() < deadline) {
+        for (int burst = 0; burst < BENCH_STEADY_SAME_BURST; ++burst) {
+            uint32_t p = phase++;
+            if (w->mode == 0 && live > 0u && (p & 7u) == 0u) {
+                size_t idx = steady_pick_index(p, live);
+                if (!steady_block_ok(&blocks[idx])) ok = 0;
+                size_t old_size = blocks[idx].size;
+                size_t new_size = old_size + 64u;
+                if (new_size > 4096u) {
+                    new_size = steady_schedule_size(0, phase++, w->id);
+                }
+                void* q = w->ops->realloc_fn(blocks[idx].ptr, new_size);
+                ++w->calls;
+                if (!q) {
+                    ok = 0;
+                    break;
+                }
+                const unsigned char* qp = (const unsigned char*)q;
+                if (qp[0] != 0x5Au ||
+                    (new_size >= old_size &&
+                     qp[old_size - 1u] != 0xA5u)) {
+                    ok = 0;
+                }
+                blocks[idx].ptr = q;
+                blocks[idx].size = new_size;
+                steady_mark_block(&blocks[idx]);
+                ++w->logical_ops;
+                continue;
+            }
+            int do_free = (live >= cap) ||
+                          (live > 0u && (p & 3u) == 0u);
+            if (do_free) {
+                size_t idx = steady_pick_index(p, live);
+                if (!steady_block_ok(&blocks[idx])) ok = 0;
+                w->ops->free_fn(blocks[idx].ptr);
+                ++w->calls;
+                blocks[idx] = blocks[--live];
+                ++w->logical_ops;
+            } else {
+                size_t size = steady_schedule_size(w->mode, p, w->id);
+                void* ptr = w->ops->malloc_fn(size);
+                ++w->calls;
+                if (!ptr) {
+                    ok = 0;
+                    break;
+                }
+                blocks[live].ptr = ptr;
+                blocks[live].size = size;
+                steady_mark_block(&blocks[live]);
+                ++live;
+                ++w->logical_ops;
+            }
+        }
+    }
+    for (size_t i = 0u; i < live; ++i) {
+        if (!steady_block_ok(&blocks[i])) ok = 0;
+        w->ops->free_fn(blocks[i].ptr);
+        ++w->calls;
+        ++w->logical_ops;
+    }
+    w->ok = ok;
+    return NULL;
+}
+
+static int steady_live_cap_for_mode(int mode) {
+    if (mode == 0) return 512;
+    if (mode == 1) return 384;
+    if (mode == 2) return BENCH_STEADY_MAX_LIVE;
+    return (int)BENCH_STEADY_CACHE_BURST;
+}
+
+static int steady_run_same_case(const alloc_ops* ops, int mode, int nt,
+                                uint64_t duration_ns, uint64_t* calls_out,
+                                uint64_t* ops_out, uint64_t* elapsed_out) {
+    if (nt < 1) nt = 1;
+    if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+    int live_cap = steady_live_cap_for_mode(mode);
+    struct block* blocks = (struct block*)calloc(
+        (size_t)nt * (size_t)live_cap, sizeof(struct block));
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    steady_same_arg* args =
+        (steady_same_arg*)bench_calloc_aligned((size_t)nt, sizeof(steady_same_arg));
+    if (!blocks || !tids || !args) {
+        free(blocks);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory for steady-state phase\n");
+        return 0;
+    }
+    scaling_gate gate;
+    if (!steady_gate_init(&gate)) {
+        free(blocks);
+        free(tids);
+        free(args);
+        fprintf(stderr, "steady-state gate init failed\n");
+        return 0;
+    }
+    for (int t = 0; t < nt; ++t) {
+        args[t].ops = ops;
+        args[t].mode = mode;
+        args[t].id = t;
+        args[t].nt = nt;
+        args[t].live_cap = live_cap;
+        args[t].gate = &gate;
+        args[t].blocks = &blocks[(size_t)t * (size_t)live_cap];
+        args[t].calls = 0u;
+        args[t].ok = 1;
+    }
+    int created = 0;
+    int create_failed = 0;
+    for (int t = 0; t < nt; ++t) {
+        if (pthread_create(&tids[t], NULL, steady_same_worker, &args[t]) !=
+            0) {
+            create_failed = 1;
+            break;
+        }
+        ++created;
+    }
+    uint64_t t0 = now_ns();
+    steady_gate_release(&gate, t0 + duration_ns, create_failed ? 2 : 1);
+    for (int t = 0; t < created; ++t) (void)pthread_join(tids[t], NULL);
+    uint64_t t1 = now_ns();
+    steady_gate_destroy(&gate);
+    uint64_t calls = 0u;
+    uint64_t logical = 0u;
+    int all_ok = !create_failed;
+    for (int t = 0; t < nt; ++t) {
+        calls += args[t].calls;
+        logical += args[t].logical_ops;
+        if (args[t].ok != 1) all_ok = 0;
+    }
+    free(blocks);
+    free(tids);
+    free(args);
+    if (!all_ok) {
+        if (create_failed) {
+            fprintf(stderr, "steady-state thread creation failed\n");
+        } else {
+            fprintf(stderr, "steady-state workload failed (threads=%d)\n",
+                    nt);
+        }
+        return 0;
+    }
+    *calls_out = calls;
+    *ops_out = logical;
+    *elapsed_out = t1 - t0;
+    return 1;
+}
+
+typedef struct steady_mpmc_batch {
+    uint32_t count;
+    struct block items[BENCH_STEADY_MPMC_BATCH];
+} steady_mpmc_batch;
+
+typedef struct steady_mpmc_slot {
+    _Atomic uint64_t seq;
+    steady_mpmc_batch batch;
+    unsigned char pad[48];
+} steady_mpmc_slot;
+
+_Static_assert(sizeof(steady_mpmc_slot) == 320u, "MPMC slot padding");
+
+typedef struct steady_mpmc_queue {
+    steady_mpmc_slot* slots;
+    uint64_t mask;
+    _Atomic uint64_t enqueue_pos;
+    unsigned char pad_enq[56];
+    _Atomic uint64_t dequeue_pos;
+} steady_mpmc_queue;
+
+static void steady_mpmc_init(steady_mpmc_queue* q, steady_mpmc_slot* slots) {
+    q->slots = slots;
+    q->mask = (uint64_t)BENCH_STEADY_MPMC_CAP - 1u;
+    atomic_init(&q->enqueue_pos, 0u);
+    atomic_init(&q->dequeue_pos, 0u);
+    for (uint64_t i = 0u; i < (uint64_t)BENCH_STEADY_MPMC_CAP; ++i) {
+        atomic_init(&slots[i].seq, i);
+    }
+}
+
+static int steady_mpmc_enqueue_batch(steady_mpmc_queue* q,
+                                     const steady_mpmc_batch* batch) {
+    uint64_t pos =
+        atomic_load_explicit(&q->enqueue_pos, memory_order_relaxed);
+    for (;;) {
+        steady_mpmc_slot* slot = &q->slots[pos & q->mask];
+        uint64_t seq =
+            atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int64_t dif = (int64_t)seq - (int64_t)pos;
+        if (dif == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &q->enqueue_pos, &pos, pos + 1u,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                slot->batch = *batch;
+                atomic_store_explicit(&slot->seq, pos + 1u,
+                                      memory_order_release);
+                return 1;
+            }
+        } else if (dif < 0) {
+            return 0;
+        } else {
+            pos = atomic_load_explicit(&q->enqueue_pos,
+                                       memory_order_relaxed);
+        }
+    }
+}
+
+static int steady_mpmc_dequeue_batch(steady_mpmc_queue* q,
+                                     steady_mpmc_batch* out) {
+    uint64_t pos =
+        atomic_load_explicit(&q->dequeue_pos, memory_order_relaxed);
+    for (;;) {
+        steady_mpmc_slot* slot = &q->slots[pos & q->mask];
+        uint64_t seq =
+            atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int64_t dif = (int64_t)seq - (int64_t)(pos + 1u);
+        if (dif == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &q->dequeue_pos, &pos, pos + 1u,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                *out = slot->batch;
+                atomic_store_explicit(&slot->seq,
+                                      pos + q->mask + 1u,
+                                      memory_order_release);
+                return 1;
+            }
+        } else if (dif < 0) {
+            return 0;
+        } else {
+            pos = atomic_load_explicit(&q->dequeue_pos,
+                                       memory_order_relaxed);
+        }
+    }
+}
+
+typedef struct __attribute__((aligned(64))) steady_mpmc_arg {
+    const alloc_ops* ops;
+    steady_mpmc_queue* queue;
+    int id;
+    int nt;
+    int producers;
+    int mode;
+    int control;
+    uint64_t seed;
+    scaling_gate* gate;
+    _Atomic int* producers_done;
+    unsigned char* dummy;
+    uint64_t calls;
+    uint64_t logical_ops;
+    int ok;
+} steady_mpmc_arg;
+
+static inline uint32_t steady_mpmc_phase(const steady_mpmc_arg* w) {
+    return (uint32_t)(w->id + 1) * 1000003u;
+}
+
+static int steady_mpmc_fill_batch(steady_mpmc_arg* w, uint32_t* phase,
+                                  steady_mpmc_batch* out) {
+    out->count = BENCH_STEADY_MPMC_BATCH;
+    for (uint32_t i = 0u; i < (uint32_t)BENCH_STEADY_MPMC_BATCH; ++i) {
+        uint32_t p = (*phase)++;
+        size_t size = steady_small_size(p, w->id);
+        struct block* item = &out->items[i];
+        item->size = size;
+        if (w->control) {
+            unsigned char* d = w->dummy;
+            d[(p + i) & 63u] = (unsigned char)(size & 0xFFu);
+            d[(p + i * 7u) & 63u] = 0x3Cu;
+            item->ptr = (void*)d;
+            ++w->logical_ops;
+            continue;
+        }
+        void* mem = w->ops->malloc_fn(size);
+        ++w->calls;
+        if (!mem) {
+            for (uint32_t j = 0u; j < i; ++j) {
+                if (out->items[j].ptr) {
+                    w->ops->free_fn(out->items[j].ptr);
+                    ++w->calls;
+                }
+                ++w->logical_ops;
+            }
+            out->count = 0u;
+            return 0;
+        }
+        ((unsigned char*)mem)[0] = 0xC3u;
+        ((unsigned char*)mem)[size - 1u] = 0x3Cu;
+        item->ptr = mem;
+        ++w->logical_ops;
+    }
+    return 1;
+}
+
+static void steady_mpmc_release_batch(steady_mpmc_arg* w,
+                                      steady_mpmc_batch* batch) {
+    for (uint32_t i = 0u; i < batch->count; ++i) {
+        if (!w->control && batch->items[i].ptr) {
+            w->ops->free_fn(batch->items[i].ptr);
+            ++w->calls;
+        }
+        ++w->logical_ops;
+    }
+    batch->count = 0u;
+}
+
+static void steady_mpmc_consume_batch(steady_mpmc_arg* w,
+                                      const steady_mpmc_batch* batch) {
+    for (uint32_t i = 0u; i < batch->count; ++i) {
+        struct block b = batch->items[i];
+        if (!w->control) {
+            const unsigned char* p = (const unsigned char*)b.ptr;
+            if (!p || b.size < 2u || p[0] != 0xC3u ||
+                p[b.size - 1u] != 0x3Cu) {
+                w->ok = 0;
+            }
+            if (b.ptr) {
+                w->ops->free_fn(b.ptr);
+            }
+            ++w->calls;
+        }
+        ++w->logical_ops;
+    }
+}
+
+static void steady_mpmc_serialized(steady_mpmc_arg* w) {
+    uint64_t deadline = w->gate->deadline_ns;
+    uint32_t phase = steady_mpmc_phase(w);
+    unsigned spins = 0u;
+    while (w->ok && now_ns() < deadline) {
+        for (int b = 0; b < BENCH_STEADY_MPMC_BURST; ++b) {
+            steady_mpmc_batch batch;
+            if (!steady_mpmc_fill_batch(w, &phase, &batch)) {
+                w->ok = 0;
+                break;
+            }
+            int enqueued = 0;
+            for (;;) {
+                if (steady_mpmc_enqueue_batch(w->queue, &batch)) {
+                    enqueued = 1;
+                    break;
+                }
+                steady_backoff(&spins);
+            }
+            if (!enqueued) {
+                steady_mpmc_release_batch(w, &batch);
+                w->ok = 0;
+                break;
+            }
+        }
+        steady_mpmc_batch out;
+        while (steady_mpmc_dequeue_batch(w->queue, &out)) {
+            steady_mpmc_consume_batch(w, &out);
+        }
+    }
+}
+
+static void steady_mpmc_producer(steady_mpmc_arg* w) {
+    uint64_t deadline = w->gate->deadline_ns;
+    uint32_t phase = steady_mpmc_phase(w);
+    unsigned spins = 0u;
+    uint64_t retries = 0u;
+    while (w->ok && now_ns() < deadline) {
+        int stop = 0;
+        for (int b = 0; b < BENCH_STEADY_MPMC_BURST && !stop; ++b) {
+            steady_mpmc_batch batch;
+            if (!steady_mpmc_fill_batch(w, &phase, &batch)) {
+                w->ok = 0;
+                stop = 1;
+                break;
+            }
+            int enqueued = 0;
+            for (;;) {
+                if (steady_mpmc_enqueue_batch(w->queue, &batch)) {
+                    enqueued = 1;
+                    break;
+                }
+                if ((retries & 63u) == 0u && now_ns() >= deadline) break;
+                ++retries;
+                steady_backoff(&spins);
+            }
+            if (!enqueued) {
+                steady_mpmc_release_batch(w, &batch);
+                stop = 1;
+                break;
+            }
+            retries = 0u;
+        }
+        if (stop) break;
+    }
+    atomic_fetch_add_explicit(w->producers_done, 1, memory_order_release);
+}
+
+static void steady_mpmc_consumer(steady_mpmc_arg* w) {
+    unsigned spins = 0u;
+    for (;;) {
+        int got = 0;
+        for (int b = 0; b < BENCH_STEADY_MPMC_BURST; ++b) {
+            steady_mpmc_batch batch;
+            if (!steady_mpmc_dequeue_batch(w->queue, &batch)) break;
+            steady_mpmc_consume_batch(w, &batch);
+            got = 1;
+        }
+        if (got) {
+            spins = 0u;
+            continue;
+        }
+        if (atomic_load_explicit(w->producers_done, memory_order_acquire) >=
+            w->producers) {
+            steady_mpmc_batch batch;
+            if (!steady_mpmc_dequeue_batch(w->queue, &batch)) break;
+            steady_mpmc_consume_batch(w, &batch);
+            continue;
+        }
+        steady_backoff(&spins);
+    }
+}
+
+static void* steady_mpmc_worker(void* arg) {
+    steady_mpmc_arg* w = (steady_mpmc_arg*)arg;
+    w->ok = 1;
+    w->calls = 0u;
+    w->logical_ops = 0u;
+    if (!contention_wait_gate(w->gate)) {
+        w->ok = 0;
+        return NULL;
+    }
+    if (w->nt == 1) {
+        steady_mpmc_serialized(w);
+        return NULL;
+    }
+    if (w->id < w->producers) {
+        steady_mpmc_producer(w);
+    } else {
+        steady_mpmc_consumer(w);
+    }
+    return NULL;
+}
+
+static void steady_pc_split(int mode, int nt, int* producers, int* consumers,
+                            int* serialized) {
+    *producers = 0;
+    *consumers = 0;
+    *serialized = 0;
+    if (mode != 4 && mode != 6 && mode != 7) return;
+    if (nt <= 1) {
+        *producers = 1;
+        *consumers = 1;
+        *serialized = 1;
+        return;
+    }
+    if (mode == 4) {
+        *producers = (nt + 1) / 2;
+        *consumers = nt - *producers;
+    } else if (mode == 6) {
+        *producers = nt - 1;
+        *consumers = 1;
+    } else {
+        *producers = 1;
+        *consumers = nt - 1;
+    }
+}
+
+static int steady_run_mpmc_case(const alloc_ops* ops, int mode, int nt,
+                                uint64_t duration_ns, int control,
+                                uint64_t* calls_out, uint64_t* ops_out,
+                                uint64_t* elapsed_out) {
+    if (nt < 1) nt = 1;
+    if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+    steady_mpmc_slot* slots = (steady_mpmc_slot*)calloc(
+        (size_t)BENCH_STEADY_MPMC_CAP, sizeof(steady_mpmc_slot));
+    unsigned char* dummy = NULL;
+    if (control) {
+        dummy = (unsigned char*)calloc((size_t)nt * 64u, 1u);
+        if (dummy) memset(dummy, 0x5Au, (size_t)nt * 64u);
+    }
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    steady_mpmc_arg* args =
+        (steady_mpmc_arg*)bench_calloc_aligned((size_t)nt, sizeof(steady_mpmc_arg));
+    if (!slots || (control && !dummy) || !tids || !args) {
+        free(slots);
+        free(dummy);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory for steady MPMC phase\n");
+        return 0;
+    }
+    steady_mpmc_queue queue;
+    steady_mpmc_init(&queue, slots);
+    _Atomic int producers_done;
+    atomic_init(&producers_done, 0);
+    int producers = 1;
+    int consumers = 1;
+    int serialized = 0;
+    steady_pc_split(mode, nt, &producers, &consumers, &serialized);
+    (void)consumers;
+    (void)serialized;
+    scaling_gate gate;
+    if (!steady_gate_init(&gate)) {
+        free(slots);
+        free(dummy);
+        free(tids);
+        free(args);
+        fprintf(stderr, "steady MPMC gate init failed\n");
+        return 0;
+    }
+    for (int t = 0; t < nt; ++t) {
+        args[t].ops = ops;
+        args[t].queue = &queue;
+        args[t].id = t;
+        args[t].nt = nt;
+        args[t].producers = producers;
+        args[t].mode = mode;
+        args[t].control = control;
+        args[t].gate = &gate;
+        args[t].producers_done = &producers_done;
+        args[t].dummy = control ? &dummy[(size_t)t * 64u] : NULL;
+        args[t].calls = 0u;
+        args[t].logical_ops = 0u;
+        args[t].ok = 1;
+    }
+    int created = 0;
+    int create_failed = 0;
+    for (int t = 0; t < nt; ++t) {
+        if (pthread_create(&tids[t], NULL, steady_mpmc_worker, &args[t]) !=
+            0) {
+            create_failed = 1;
+            break;
+        }
+        ++created;
+    }
+    uint64_t t0 = now_ns();
+    steady_gate_release(&gate, t0 + duration_ns, create_failed ? 2 : 1);
+    for (int t = 0; t < created; ++t) (void)pthread_join(tids[t], NULL);
+    uint64_t t1 = now_ns();
+    steady_gate_destroy(&gate);
+    uint64_t calls = 0u;
+    uint64_t logical = 0u;
+    int all_ok = !create_failed;
+    for (int t = 0; t < nt; ++t) {
+        calls += args[t].calls;
+        logical += args[t].logical_ops;
+        if (args[t].ok != 1) all_ok = 0;
+    }
+    free(slots);
+    free(dummy);
+    free(tids);
+    free(args);
+    if (!all_ok) {
+        if (create_failed) {
+            fprintf(stderr, "steady MPMC thread creation failed\n");
+        } else {
+            fprintf(stderr,
+                    "steady MPMC workload failed (mode=%d threads=%d)\n",
+                    mode, nt);
+        }
+        return 0;
+    }
+    *calls_out = calls;
+    *ops_out = logical;
+    *elapsed_out = t1 - t0;
+    return 1;
+}
+
+typedef struct steady_exchange_shared {
+    /* Two slots prevent the fast path's next-iteration store from
+       overwriting the value a slower peer has not read yet. */
+    _Atomic int continue_flag[2];
+} steady_exchange_shared;
+
+typedef struct __attribute__((aligned(64))) steady_exchange_arg {
+    const alloc_ops* ops;
+    int id;
+    int nt;
+    int control;
+    scaling_gate* gate;
+    struct block* blocks; /* nt * 2 * batch */
+    unsigned char* touch; /* control: nt * 2 * batch * 8 */
+    pthread_barrier_t* barrier;
+    steady_exchange_shared* shared;
+    uint64_t calls;
+    uint64_t logical_ops;
+    int ok;
+} steady_exchange_arg;
+
+static struct block* steady_exchange_blocks(steady_exchange_arg* w, int tid,
+                                            int buf) {
+    size_t batch = (size_t)BENCH_STEADY_EXCHANGE_BATCH;
+    return &w->blocks[((size_t)tid * 2u + (size_t)buf) * batch];
+}
+
+static unsigned char* steady_exchange_touch(steady_exchange_arg* w, int tid,
+                                            int buf) {
+    size_t span =
+        (size_t)BENCH_STEADY_EXCHANGE_BATCH * 8u;
+    return &w->touch[((size_t)tid * 2u + (size_t)buf) * span];
+}
+
+static void steady_exchange_alloc_range(steady_exchange_arg* w,
+                                        struct block* mine,
+                                        unsigned char* touch,
+                                        uint32_t* phase) {
+    const size_t batch = (size_t)BENCH_STEADY_EXCHANGE_BATCH;
+    for (size_t i = 0u; i < batch; ++i) {
+        uint32_t p = (*phase)++;
+        size_t size = steady_small_size(p, w->id);
+        if (w->control) {
+            touch[i * 8u] = (unsigned char)(size & 0xFFu);
+            ++w->logical_ops;
+            continue;
+        }
+        void* mem = w->ops->malloc_fn(size);
+        ++w->calls;
+        if (mem) {
+            ((unsigned char*)mem)[0] = 0xC3u;
+            ((unsigned char*)mem)[size - 1u] = 0x3Cu;
+            mine[i].ptr = mem;
+            mine[i].size = size;
+        } else {
+            mine[i].ptr = NULL;
+            mine[i].size = 0u;
+            w->ok = 0;
+        }
+        ++w->logical_ops;
+    }
+}
+
+static void steady_exchange_free_range(steady_exchange_arg* w,
+                                       struct block* next,
+                                       unsigned char* touch) {
+    const size_t batch = (size_t)BENCH_STEADY_EXCHANGE_BATCH;
+    for (size_t i = 0u; i < batch; ++i) {
+        if (w->control) {
+            touch[i * 8u] ^= 0x5Au;
+            ++w->logical_ops;
+            continue;
+        }
+        struct block b = next[i];
+        if (b.ptr) {
+            const unsigned char* p = (const unsigned char*)b.ptr;
+            if (b.size < 2u || p[0] != 0xC3u ||
+                p[b.size - 1u] != 0x3Cu) {
+                w->ok = 0;
+            }
+            w->ops->free_fn(b.ptr);
+            ++w->calls;
+        }
+        next[i].ptr = NULL;
+        next[i].size = 0u;
+        ++w->logical_ops;
+    }
+}
+
+static void* steady_exchange_worker(void* arg) {
+    steady_exchange_arg* w = (steady_exchange_arg*)arg;
+    w->ok = 1;
+    w->calls = 0u;
+    w->logical_ops = 0u;
+    if (!contention_wait_gate(w->gate)) {
+        w->ok = 0;
+        return NULL;
+    }
+    uint64_t deadline = w->gate->deadline_ns;
+    int nt = w->nt > 0 ? w->nt : 1;
+    int neighbor = (w->id + 1) % nt;
+    uint32_t phase = (uint32_t)(w->id + 1) * 1000003u;
+    int cur = 0;
+
+    steady_exchange_alloc_range(
+        w, steady_exchange_blocks(w, w->id, cur),
+        w->control ? steady_exchange_touch(w, w->id, cur) : NULL, &phase);
+    (void)pthread_barrier_wait(w->barrier);
+
+    for (;;) {
+        int other = cur ^ 1;
+        steady_exchange_free_range(
+            w, steady_exchange_blocks(w, neighbor, cur),
+            w->control ? steady_exchange_touch(w, neighbor, cur) : NULL);
+        steady_exchange_alloc_range(
+            w, steady_exchange_blocks(w, w->id, other),
+            w->control ? steady_exchange_touch(w, w->id, other) : NULL,
+            &phase);
+        if (w->id == 0) {
+            int cont = now_ns() < deadline ? 1 : 0;
+            atomic_store_explicit(&w->shared->continue_flag[cur], cont,
+                                  memory_order_release);
+        }
+        (void)pthread_barrier_wait(w->barrier);
+        int cont = atomic_load_explicit(&w->shared->continue_flag[cur],
+                                        memory_order_acquire);
+        cur = other;
+        if (!cont) break;
+    }
+
+    steady_exchange_free_range(
+        w, steady_exchange_blocks(w, neighbor, cur),
+        w->control ? steady_exchange_touch(w, neighbor, cur) : NULL);
+    return NULL;
+}
+
+static int steady_run_exchange_case(const alloc_ops* ops, int nt,
+                                    uint64_t duration_ns, int control,
+                                    uint64_t* calls_out, uint64_t* ops_out,
+                                    uint64_t* elapsed_out) {
+    if (nt < 1) nt = 1;
+    if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+    size_t batch = (size_t)BENCH_STEADY_EXCHANGE_BATCH;
+    struct block* blocks = NULL;
+    unsigned char* touch = NULL;
+    if (control) {
+        touch = (unsigned char*)calloc((size_t)nt * 2u * batch * 8u, 1u);
+    } else {
+        blocks = (struct block*)calloc((size_t)nt * 2u * batch,
+                                       sizeof(struct block));
+    }
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    steady_exchange_arg* args = (steady_exchange_arg*)bench_calloc_aligned(
+        (size_t)nt, sizeof(steady_exchange_arg));
+    pthread_barrier_t barrier;
+    int barrier_ok = pthread_barrier_init(&barrier, NULL, (unsigned)nt) == 0;
+    if ((control && !touch) || (!control && !blocks) || !tids || !args ||
+        !barrier_ok) {
+        if (barrier_ok) pthread_barrier_destroy(&barrier);
+        free(blocks);
+        free(touch);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory/init failure for steady exchange\n");
+        return 0;
+    }
+    steady_exchange_shared shared;
+    atomic_init(&shared.continue_flag[0], 1);
+    atomic_init(&shared.continue_flag[1], 1);
+    scaling_gate gate;
+    if (!steady_gate_init(&gate)) {
+        pthread_barrier_destroy(&barrier);
+        free(blocks);
+        free(touch);
+        free(tids);
+        free(args);
+        fprintf(stderr, "steady exchange gate init failed\n");
+        return 0;
+    }
+    for (int t = 0; t < nt; ++t) {
+        args[t].ops = ops;
+        args[t].id = t;
+        args[t].nt = nt;
+        args[t].control = control;
+        args[t].gate = &gate;
+        args[t].blocks = blocks;
+        args[t].touch = touch;
+        args[t].barrier = &barrier;
+        args[t].shared = &shared;
+        args[t].calls = 0u;
+        args[t].logical_ops = 0u;
+        args[t].ok = 1;
+    }
+    int created = 0;
+    int create_failed = 0;
+    for (int t = 0; t < nt; ++t) {
+        if (pthread_create(&tids[t], NULL, steady_exchange_worker,
+                           &args[t]) != 0) {
+            create_failed = 1;
+            break;
+        }
+        ++created;
+    }
+    uint64_t t0 = now_ns();
+    steady_gate_release(&gate, t0 + duration_ns, create_failed ? 2 : 1);
+    for (int t = 0; t < created; ++t) (void)pthread_join(tids[t], NULL);
+    uint64_t t1 = now_ns();
+    steady_gate_destroy(&gate);
+    pthread_barrier_destroy(&barrier);
+    uint64_t calls = 0u;
+    uint64_t logical = 0u;
+    int all_ok = !create_failed;
+    for (int t = 0; t < nt; ++t) {
+        calls += args[t].calls;
+        logical += args[t].logical_ops;
+        if (args[t].ok != 1) all_ok = 0;
+    }
+    free(blocks);
+    free(touch);
+    free(tids);
+    free(args);
+    if (!all_ok) {
+        if (create_failed) {
+            fprintf(stderr, "steady exchange thread creation failed\n");
+        } else {
+            fprintf(stderr,
+                    "steady exchange workload failed (threads=%d)\n", nt);
+        }
+        return 0;
+    }
+    *calls_out = calls;
+    *ops_out = logical;
+    *elapsed_out = t1 - t0;
+    return 1;
+}
+
+static int steady_run_churn_case(const alloc_ops* ops, int nt,
+                                 uint64_t duration_ns, uint64_t* calls_out,
+                                 uint64_t* ops_out, uint64_t* elapsed_out) {
+    if (nt < 1) nt = 1;
+    if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+    long chunk = BENCH_STEADY_CHURN_CHUNK;
+    struct block* blocks = (struct block*)calloc(
+        (size_t)nt * (size_t)chunk, sizeof(struct block));
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    churn_wave_arg* args =
+        (churn_wave_arg*)bench_calloc_aligned((size_t)nt, sizeof(churn_wave_arg));
+    pthread_barrier_t barrier;
+    int barrier_ok = pthread_barrier_init(&barrier, NULL, (unsigned)nt) == 0;
+    if (!blocks || !tids || !args || !barrier_ok) {
+        if (barrier_ok) pthread_barrier_destroy(&barrier);
+        free(blocks);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory/init failure for steady churn\n");
+        return 0;
+    }
+    scaling_gate gate;
+    if (!steady_gate_init(&gate)) {
+        pthread_barrier_destroy(&barrier);
+        free(blocks);
+        free(tids);
+        free(args);
+        fprintf(stderr, "steady churn gate init failed\n");
+        return 0;
+    }
+    uint64_t calls = 0u;
+    uint64_t logical = 0u;
+    int all_ok = 1;
+    uint64_t waves = 0u;
+    uint64_t t0 = now_ns();
+    uint64_t deadline = t0 + duration_ns;
+    while (now_ns() < deadline) {
+        pthread_mutex_lock(&gate.mu);
+        gate.start = 0;
+        pthread_mutex_unlock(&gate.mu);
+        for (int t = 0; t < nt; ++t) {
+            args[t].ops = ops;
+            args[t].chunk = chunk;
+            args[t].capacity = chunk;
+            uint64_t seed =
+                BENCH_WORKLOAD_SEED ^
+                ((uint64_t)(t + 1) * 0x9e3779b97f4a7c15ULL) ^
+                ((waves + 1u) * 0xd1b54a32d192ed03ULL) ^
+                (8ULL << 32);
+            if (seed == 0u) seed = 1u;
+            args[t].seed = seed;
+            args[t].id = t;
+            args[t].threads = nt;
+            args[t].blocks = blocks;
+            args[t].barrier = &barrier;
+            args[t].gate = &gate;
+            args[t].calls = 0u;
+            args[t].ok = 1;
+        }
+        int created = 0;
+        int create_failed = 0;
+        for (int t = 0; t < nt; ++t) {
+            if (pthread_create(&tids[t], NULL, churn_wave_worker,
+                               &args[t]) != 0) {
+                create_failed = 1;
+                break;
+            }
+            ++created;
+        }
+        steady_gate_release(&gate, deadline, create_failed ? 2 : 1);
+        for (int t = 0; t < created; ++t) {
+            (void)pthread_join(tids[t], NULL);
+        }
+        if (create_failed) {
+            all_ok = 0;
+            break;
+        }
+        for (int t = 0; t < nt; ++t) {
+            calls += args[t].calls;
+            if (args[t].ok != 1) all_ok = 0;
+        }
+        logical += (uint64_t)nt * (uint64_t)chunk * 2u;
+        ++waves;
+    }
+    uint64_t t1 = now_ns();
+    steady_gate_destroy(&gate);
+    pthread_barrier_destroy(&barrier);
+    free(blocks);
+    free(tids);
+    free(args);
+    if (!all_ok) {
+        fprintf(stderr, "steady churn workload failed (threads=%d)\n", nt);
+        return 0;
+    }
+    *calls_out = calls;
+    *ops_out = logical;
+    *elapsed_out = t1 - t0;
+    return 1;
+}
+
+typedef struct __attribute__((aligned(64))) steady_control_same_arg {
+    int id;
+    scaling_gate* gate;
+    unsigned char* scratch;
+    uint64_t ops;
+} steady_control_same_arg;
+
+static void* steady_control_same_worker(void* arg) {
+    steady_control_same_arg* w = (steady_control_same_arg*)arg;
+    w->ops = 0u;
+    if (!contention_wait_gate(w->gate)) return NULL;
+    uint64_t deadline = w->gate->deadline_ns;
+    unsigned char* scratch = w->scratch;
+    uint32_t phase = 0u;
+    size_t live = 0u;
+    while (now_ns() < deadline) {
+        for (int burst = 0; burst < BENCH_STEADY_SAME_BURST; ++burst) {
+            uint32_t p = phase++;
+            size_t size = steady_schedule_size(0, p, w->id);
+            if (live == 0u || (p & 3u) == 0u) {
+                if (live > 0u) --live;
+            } else if (live < 384u) {
+                ++live;
+            }
+            size_t slot = (size_t)(p & 15u);
+            scratch[slot * 64u] = (unsigned char)(size & 0xFFu);
+            scratch[slot * 64u + (size & 63u)] =
+                (unsigned char)((size >> 8) & 0xFFu);
+            ++w->ops;
+        }
+    }
+    return NULL;
+}
+
+static int steady_run_control_same(int nt, uint64_t duration_ns,
+                                   uint64_t* ops_out,
+                                   uint64_t* elapsed_out) {
+    if (nt < 1) nt = 1;
+    if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+    unsigned char* scratch =
+        (unsigned char*)calloc((size_t)nt * 16u * 64u, 1u);
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    steady_control_same_arg* args = (steady_control_same_arg*)bench_calloc_aligned(
+        (size_t)nt, sizeof(steady_control_same_arg));
+    if (!scratch || !tids || !args) {
+        free(scratch);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory for harness control\n");
+        return 0;
+    }
+    scaling_gate gate;
+    if (!steady_gate_init(&gate)) {
+        free(scratch);
+        free(tids);
+        free(args);
+        fprintf(stderr, "harness control gate init failed\n");
+        return 0;
+    }
+    for (int t = 0; t < nt; ++t) {
+        args[t].id = t;
+        args[t].gate = &gate;
+        args[t].scratch = &scratch[(size_t)t * 16u * 64u];
+        args[t].ops = 0u;
+    }
+    int created = 0;
+    int create_failed = 0;
+    for (int t = 0; t < nt; ++t) {
+        if (pthread_create(&tids[t], NULL, steady_control_same_worker,
+                           &args[t]) != 0) {
+            create_failed = 1;
+            break;
+        }
+        ++created;
+    }
+    uint64_t t0 = now_ns();
+    steady_gate_release(&gate, t0 + duration_ns, create_failed ? 2 : 1);
+    for (int t = 0; t < created; ++t) (void)pthread_join(tids[t], NULL);
+    uint64_t t1 = now_ns();
+    steady_gate_destroy(&gate);
+    uint64_t ops = 0u;
+    for (int t = 0; t < nt; ++t) ops += args[t].ops;
+    free(scratch);
+    free(tids);
+    free(args);
+    if (create_failed) {
+        fprintf(stderr, "harness control thread creation failed\n");
+        return 0;
+    }
+    *ops_out = ops;
+    *elapsed_out = t1 - t0;
+    return 1;
+}
+
+typedef struct __attribute__((aligned(64))) steady_control_churn_arg {
+    scaling_gate* gate;
+    pthread_barrier_t* barrier;
+    int ok;
+} steady_control_churn_arg;
+
+static void* steady_control_churn_worker(void* arg) {
+    steady_control_churn_arg* w = (steady_control_churn_arg*)arg;
+    w->ok = 1;
+    if (!contention_wait_gate(w->gate)) {
+        w->ok = 0;
+        return NULL;
+    }
+    (void)pthread_barrier_wait(w->barrier);
+    return NULL;
+}
+
+static int steady_run_control_churn(int nt, uint64_t duration_ns,
+                                    uint64_t* ops_out,
+                                    uint64_t* elapsed_out) {
+    if (nt < 1) nt = 1;
+    if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+    pthread_t* tids = (pthread_t*)calloc((size_t)nt, sizeof(pthread_t));
+    steady_control_churn_arg* args = (steady_control_churn_arg*)bench_calloc_aligned(
+        (size_t)nt, sizeof(steady_control_churn_arg));
+    pthread_barrier_t barrier;
+    int barrier_ok = pthread_barrier_init(&barrier, NULL, (unsigned)nt) == 0;
+    if (!tids || !args || !barrier_ok) {
+        if (barrier_ok) pthread_barrier_destroy(&barrier);
+        free(tids);
+        free(args);
+        fprintf(stderr, "out of memory/init failure for churn control\n");
+        return 0;
+    }
+    scaling_gate gate;
+    if (!steady_gate_init(&gate)) {
+        pthread_barrier_destroy(&barrier);
+        free(tids);
+        free(args);
+        fprintf(stderr, "churn control gate init failed\n");
+        return 0;
+    }
+    uint64_t ops = 0u;
+    uint64_t t0 = now_ns();
+    uint64_t deadline = t0 + duration_ns;
+    while (now_ns() < deadline) {
+        pthread_mutex_lock(&gate.mu);
+        gate.start = 0;
+        pthread_mutex_unlock(&gate.mu);
+        for (int t = 0; t < nt; ++t) {
+            args[t].gate = &gate;
+            args[t].barrier = &barrier;
+            args[t].ok = 1;
+        }
+        int created = 0;
+        int create_failed = 0;
+        for (int t = 0; t < nt; ++t) {
+            if (pthread_create(&tids[t], NULL, steady_control_churn_worker,
+                               &args[t]) != 0) {
+                create_failed = 1;
+                break;
+            }
+            ++created;
+        }
+        steady_gate_release(&gate, deadline, create_failed ? 2 : 1);
+        for (int t = 0; t < created; ++t) {
+            (void)pthread_join(tids[t], NULL);
+        }
+        if (create_failed) {
+            steady_gate_destroy(&gate);
+            pthread_barrier_destroy(&barrier);
+            free(tids);
+            free(args);
+            fprintf(stderr, "churn control thread creation failed\n");
+            return 0;
+        }
+        ops += (uint64_t)nt;
+    }
+    uint64_t t1 = now_ns();
+    steady_gate_destroy(&gate);
+    pthread_barrier_destroy(&barrier);
+    free(tids);
+    free(args);
+    *ops_out = ops;
+    *elapsed_out = t1 - t0;
+    return 1;
+}
+
+static int execute_steady(const loaded_alloc* alloc,
+                          const steady_config* cfg, result_set* rs) {
+    for (unsigned mode = 0u; mode < BENCH_STEADY_WORKLOADS; ++mode) {
+        if ((cfg->workload_mask & (1u << mode)) == 0u) continue;
+        for (int m = 0; m < cfg->thread_count; ++m) {
+            int nt = cfg->thread_counts[m];
+            if (nt < 1) nt = 1;
+            if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+            int producers = 0, consumers = 0, serialized = 0;
+            steady_pc_split((int)mode, nt, &producers, &consumers,
+                            &serialized);
+            uint64_t calls = 0u, ops = 0u, elapsed = 0u;
+            int ok = 1;
+            if (cfg->warmup_ms > 0) {
+                uint64_t wns = steady_ms_to_ns(cfg->warmup_ms);
+                switch (mode) {
+                case 0u:
+                case 1u:
+                case 2u:
+                case 3u:
+                    ok = steady_run_same_case(&alloc->ops, (int)mode, nt,
+                                              wns, &calls, &ops, &elapsed);
+                    break;
+                case 4u:
+                case 6u:
+                case 7u:
+                    ok = steady_run_mpmc_case(&alloc->ops, (int)mode, nt,
+                                              wns, 0, &calls, &ops,
+                                              &elapsed);
+                    break;
+                case 5u:
+                    ok = steady_run_exchange_case(&alloc->ops, nt, wns, 0,
+                                                  &calls, &ops, &elapsed);
+                    break;
+                default:
+                    ok = steady_run_churn_case(&alloc->ops, nt, wns, &calls,
+                                               &ops, &elapsed);
+                    break;
+                }
+                if (!ok) {
+                    fprintf(stderr,
+                            "steady warm-up failed (%s threads=%d)\n",
+                            k_steady_workload_names[mode], nt);
+                    return 0;
+                }
+            }
+            uint64_t dns = steady_ms_to_ns(cfg->duration_ms);
+            switch (mode) {
+            case 0u:
+            case 1u:
+            case 2u:
+            case 3u:
+                ok = steady_run_same_case(&alloc->ops, (int)mode, nt, dns,
+                                          &calls, &ops, &elapsed);
+                break;
+            case 4u:
+            case 6u:
+            case 7u:
+                ok = steady_run_mpmc_case(&alloc->ops, (int)mode, nt, dns, 0,
+                                          &calls, &ops, &elapsed);
+                break;
+            case 5u:
+                ok = steady_run_exchange_case(&alloc->ops, nt, dns, 0,
+                                              &calls, &ops, &elapsed);
+                break;
+            default:
+                ok = steady_run_churn_case(&alloc->ops, nt, dns, &calls,
+                                           &ops, &elapsed);
+                break;
+            }
+            if (!ok) {
+                fprintf(stderr, "steady workload failed (%s threads=%d)\n",
+                        k_steady_workload_names[mode], nt);
+                return 0;
+            }
+            steady_summary* s = &rs->steady[mode][m];
+            memset(s, 0, sizeof(*s));
+            s->threads = nt;
+            s->mode = (int)mode;
+            (void)snprintf(s->workload, sizeof(s->workload), "%s",
+                           k_steady_workload_names[mode]);
+            s->producers = producers;
+            s->consumers = consumers;
+            s->serialized_single_thread = serialized;
+            s->warmup_ms = cfg->warmup_ms;
+            s->duration_ms = cfg->duration_ms;
+            s->total_allocator_calls = calls;
+            s->logical_ops = ops;
+            s->elapsed_ns = elapsed;
+            double elapsed_s = (double)elapsed / 1000000000.0;
+            s->allocator_calls_per_sec =
+                elapsed_s > 0.0 ? (double)calls / elapsed_s : 0.0;
+            s->logical_ops_per_sec =
+                elapsed_s > 0.0 ? (double)ops / elapsed_s : 0.0;
+            s->ns_per_allocator_call =
+                calls ? (double)elapsed / (double)calls : 0.0;
+        }
+    }
+    for (unsigned mode = 0u; mode < BENCH_STEADY_WORKLOADS; ++mode) {
+        if ((cfg->workload_mask & (1u << mode)) == 0u) continue;
+        double baseline = 0.0;
+        for (int m = 0; m < cfg->thread_count; ++m) {
+            if (rs->steady[mode][m].threads == 1) {
+                baseline =
+                    rs->steady[mode][m].allocator_calls_per_sec;
+                break;
+            }
+        }
+        for (int m = 0; m < cfg->thread_count; ++m) {
+            steady_summary* s = &rs->steady[mode][m];
+            if (baseline > 0.0) {
+                s->scaling_vs_1_thread =
+                    s->allocator_calls_per_sec / baseline;
+            }
+            s->scaling_efficiency =
+                s->threads > 0
+                    ? s->scaling_vs_1_thread / (double)s->threads
+                    : 0.0;
+        }
+    }
+    if (rs->has_velocity) {
+        (void)velocity_alloc_flush_thread_cache();
+        velocity_alloc_snapshot snap;
+        if (!velocity_snapshot(&snap)) {
+            fprintf(stderr, "steady velocity snapshot failed\n");
+            return 0;
+        }
+        velocity_alloc_verify_report rep;
+        memset(&rep, 0, sizeof(rep));
+        velocity_alloc_status st =
+            velocity_alloc_verify(&rep, sizeof(rep));
+        if (st != VELOCITY_ALLOC_OK || rep.ok != 1u) {
+            fprintf(stderr, "steady velocity verify failed: %s\n",
+                    rep.message);
+            return 0;
+        }
+        rs->steady_snapshot = snap;
+        if (snap.live_allocations != 0u || snap.bytes_live != 0u ||
+            snap.cached_blocks != 0u || snap.slabs_current != 0u) {
+            fprintf(stderr,
+                    "steady state leak/reclamation check failed: "
+                    "live=%" PRIu64 " bytes=%" PRIu64 " cached=%" PRIu64
+                    " slabs=%" PRIu64 "\n",
+                    snap.live_allocations, snap.bytes_live,
+                    snap.cached_blocks, snap.slabs_current);
+            return 0;
+        }
+    } else {
+        memset(&rs->steady_snapshot, 0, sizeof(rs->steady_snapshot));
+    }
+    rs->steady_verify_ok = 1;
+    return 1;
+}
+
+static int execute_harness_controls(const steady_config* cfg,
+                                    result_set* rs) {
+    uint64_t dns = steady_ms_to_ns(cfg->control_ms);
+    for (unsigned c = 0u; c < BENCH_HARNESS_CONTROLS; ++c) {
+        for (int m = 0; m < cfg->thread_count; ++m) {
+            int nt = cfg->thread_counts[m];
+            if (nt < 1) nt = 1;
+            if (nt > BENCH_MAX_THREADS) nt = BENCH_MAX_THREADS;
+            uint64_t calls = 0u, ops = 0u, elapsed = 0u;
+            int ok = 1;
+            switch (c) {
+            case 0u:
+                ok = steady_run_control_same(nt, dns, &ops, &elapsed);
+                break;
+            case 1u:
+                ok = steady_run_mpmc_case(NULL, 4, nt, dns, 1, &calls, &ops,
+                                          &elapsed);
+                break;
+            case 2u:
+                ok = steady_run_exchange_case(NULL, nt, dns, 1, &calls,
+                                              &ops, &elapsed);
+                break;
+            default:
+                ok = steady_run_control_churn(nt, dns, &ops, &elapsed);
+                break;
+            }
+            if (!ok) {
+                fprintf(stderr,
+                        "harness control failed (%s threads=%d)\n",
+                        k_harness_control_names[c], nt);
+                return 0;
+            }
+            harness_control_summary* hc = &rs->control[c][m];
+            memset(hc, 0, sizeof(*hc));
+            (void)snprintf(hc->name, sizeof(hc->name), "%s",
+                           k_harness_control_names[c]);
+            hc->threads = nt;
+            hc->duration_ms = cfg->control_ms;
+            hc->coordination_ops = ops;
+            hc->elapsed_ns = elapsed;
+            double elapsed_s = (double)elapsed / 1000000000.0;
+            hc->coordination_ops_per_sec =
+                elapsed_s > 0.0 ? (double)ops / elapsed_s : 0.0;
+            hc->ns_per_coordination_op =
+                ops ? (double)elapsed / (double)ops : 0.0;
         }
     }
     return 1;
@@ -1960,6 +3583,118 @@ static void print_run_json(const result_set* rs, const run_result* r,
     (void)rs;
 }
 
+static void print_steady_state_json(const result_set* rs) {
+    printf("  \"steady_state\": {\n");
+    printf("    \"enabled\": %s,\n",
+           rs->steady_enabled ? "true" : "false");
+    printf("    \"duration_ms\": %d,\n", rs->steady_duration_ms);
+    printf("    \"warmup_ms\": %d,\n", rs->steady_warmup_ms);
+    printf("    \"control_ms\": %d,\n", rs->control_duration_ms);
+    int selected_workloads = 0;
+    if (rs->steady_enabled) {
+        for (unsigned mode = 0u; mode < BENCH_STEADY_WORKLOADS; ++mode) {
+            if ((rs->steady_workload_mask & (1u << mode)) != 0u) {
+                ++selected_workloads;
+            }
+        }
+    }
+    printf("    \"workload_count\": %d,\n", selected_workloads);
+    printf("    \"thread_counts\": [");
+    if (rs->steady_enabled) {
+        for (int i = 0; i < rs->steady_thread_count; ++i) {
+            printf("%s%d", i ? ", " : "", rs->steady_threads[i]);
+        }
+    }
+    printf("],\n");
+    printf("    \"verify_ok\": %s,\n",
+           rs->steady_verify_ok ? "true" : "false");
+    printf("    \"snapshot\": ");
+    if (rs->has_velocity && rs->steady_enabled) {
+        print_velocity_snapshot_json(&rs->steady_snapshot);
+    } else {
+        printf("null");
+    }
+    printf(",\n    \"workloads\": [\n");
+    int total = 0;
+    if (rs->steady_enabled) {
+        for (unsigned mode = 0u; mode < BENCH_STEADY_WORKLOADS; ++mode) {
+            if ((rs->steady_workload_mask & (1u << mode)) == 0u) continue;
+            total += rs->steady_thread_count;
+        }
+    }
+    int entry = 0;
+    if (rs->steady_enabled) {
+        for (unsigned mode = 0u; mode < BENCH_STEADY_WORKLOADS; ++mode) {
+            if ((rs->steady_workload_mask & (1u << mode)) == 0u) continue;
+            for (int i = 0; i < rs->steady_thread_count; ++i) {
+                const steady_summary* st = &rs->steady[mode][i];
+                printf("      {\"workload\": ");
+                print_json_string(st->workload);
+                printf(", \"threads\": %d"
+                       ", \"producers\": %d"
+                       ", \"consumers\": %d"
+                       ", \"serialized_single_thread\": %s"
+                       ", \"warmup_ms\": %d"
+                       ", \"duration_ms\": %d"
+                       ", \"total_allocator_calls\": %" PRIu64
+                       ", \"logical_ops\": %" PRIu64
+                       ", \"elapsed_ns\": %" PRIu64
+                       ", \"allocator_calls_per_sec\": %.3f"
+                       ", \"logical_ops_per_sec\": %.3f"
+                       ", \"ns_per_allocator_call\": %.3f"
+                       ", \"scaling_vs_1_thread\": %.6f"
+                       ", \"scaling_efficiency\": %.6f}%s\n",
+                       st->threads, st->producers, st->consumers,
+                       st->serialized_single_thread ? "true" : "false",
+                       st->warmup_ms, st->duration_ms,
+                       st->total_allocator_calls, st->logical_ops,
+                       st->elapsed_ns, st->allocator_calls_per_sec,
+                       st->logical_ops_per_sec,
+                       st->ns_per_allocator_call,
+                       st->scaling_vs_1_thread, st->scaling_efficiency,
+                       ++entry < total ? "," : "");
+            }
+        }
+    }
+    printf("    ]\n  },\n");
+}
+
+static void print_harness_control_json(const result_set* rs) {
+    int enabled = rs->control_duration_ms > 0;
+    printf("  \"harness_control\": {\n");
+    printf("    \"enabled\": %s,\n", enabled ? "true" : "false");
+    printf("    \"duration_ms\": %d,\n", rs->control_duration_ms);
+    printf("    \"auto_subtracted\": false,\n");
+    printf("    \"control_count\": %d,\n",
+           enabled ? (int)BENCH_HARNESS_CONTROLS : 0);
+    printf("    \"controls\": [\n");
+    int total = enabled ? (int)BENCH_HARNESS_CONTROLS *
+                              rs->steady_thread_count
+                        : 0;
+    int entry = 0;
+    if (enabled) {
+        for (unsigned c = 0u; c < BENCH_HARNESS_CONTROLS; ++c) {
+            for (int i = 0; i < rs->steady_thread_count; ++i) {
+                const harness_control_summary* hc = &rs->control[c][i];
+                printf("      {\"name\": ");
+                print_json_string(hc->name);
+                printf(", \"threads\": %d"
+                       ", \"duration_ms\": %d"
+                       ", \"coordination_ops\": %" PRIu64
+                       ", \"elapsed_ns\": %" PRIu64
+                       ", \"coordination_ops_per_sec\": %.3f"
+                       ", \"ns_per_coordination_op\": %.3f}%s\n",
+                       hc->threads, hc->duration_ms,
+                       hc->coordination_ops, hc->elapsed_ns,
+                       hc->coordination_ops_per_sec,
+                       hc->ns_per_coordination_op,
+                       ++entry < total ? "," : "");
+            }
+        }
+    }
+    printf("    ]\n  },\n");
+}
+
 static void print_result_json(const result_set* rs) {
     printf("{\n");
     printf("  \"schema_version\": %u,\n", BENCH_SCHEMA_VERSION);
@@ -2047,6 +3782,8 @@ static void print_result_json(const result_set* rs) {
         }
     }
     printf("  ],\n");
+    print_steady_state_json(rs);
+    print_harness_control_json(rs);
     printf("  \"runs\": [\n");
     for (int i = 0; i < rs->runs; ++i) {
         print_run_json(rs, &rs->run_results[i], i + 1);
@@ -2188,6 +3925,39 @@ static void print_result_human(const result_set* rs) {
         }
         printf("\n");
     }
+    if (rs->steady_enabled) {
+        printf("  steady_state: duration_ms=%d warmup_ms=%d verify_ok=%s\n",
+               rs->steady_duration_ms, rs->steady_warmup_ms,
+               rs->steady_verify_ok ? "true" : "false");
+        for (unsigned mode = 0u; mode < BENCH_STEADY_WORKLOADS; ++mode) {
+            if ((rs->steady_workload_mask & (1u << mode)) == 0u) continue;
+            printf("    steady[%s]:",
+                   k_steady_workload_names[mode]);
+            for (int i = 0; i < rs->steady_thread_count; ++i) {
+                const steady_summary* st = &rs->steady[mode][i];
+                printf(" [threads=%d calls_per_sec=%.2f "
+                       "logical_ops_per_sec=%.2f scaling_vs_1=%.4f]",
+                       st->threads, st->allocator_calls_per_sec,
+                       st->logical_ops_per_sec,
+                       st->scaling_vs_1_thread);
+            }
+            printf("\n");
+        }
+    }
+    if (rs->control_duration_ms > 0) {
+        printf("  harness_control: duration_ms=%d auto_subtracted=false\n",
+               rs->control_duration_ms);
+        for (unsigned c = 0u; c < BENCH_HARNESS_CONTROLS; ++c) {
+            printf("    control[%s]:", k_harness_control_names[c]);
+            for (int i = 0; i < rs->steady_thread_count; ++i) {
+                const harness_control_summary* hc = &rs->control[c][i];
+                printf(" [threads=%d ops_per_sec=%.2f ns_per_op=%.2f]",
+                       hc->threads, hc->coordination_ops_per_sec,
+                       hc->ns_per_coordination_op);
+            }
+            printf("\n");
+        }
+    }
 }
 
 static int prepare_allocator(const char* name, loaded_alloc* out) {
@@ -2258,6 +4028,8 @@ static void usage(const char* argv0) {
             "usage: %s [--allocator velocity|glibc|jemalloc|tcmalloc|"
             "tcmalloc-minimal|mimalloc[,NAME...]] [--operations N] "
             "[--frag-blocks N] [--warmup N] [--runs N] [--threads LIST] "
+            "[--steady-ms N] [--steady-warmup-ms N] [--control-ms N] "
+            "[--steady-threads LIST] [--steady-workloads LIST|all] "
             "[--probe] [--json]\n",
             argv0);
 }
@@ -2271,6 +4043,11 @@ int main(int argc, char** argv) {
     int json = 0;
     int probe = 0;
     const char* threads_arg = "1,2,4,8";
+    long steady_ms = 0;
+    long steady_warmup_ms = -1;
+    long control_ms = -1;
+    const char* steady_threads_arg = NULL;
+    const char* steady_workloads_arg = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--allocator") == 0 && i + 1 < argc) {
             allocator_arg = argv[++i];
@@ -2284,6 +4061,34 @@ int main(int argc, char** argv) {
             runs = (int)strtol(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads_arg = argv[++i];
+        } else if (strcmp(argv[i], "--steady-ms") == 0 && i + 1 < argc) {
+            char* end = NULL;
+            steady_ms = strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || steady_ms < 0) {
+                fprintf(stderr, "invalid --steady-ms value\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--steady-warmup-ms") == 0 &&
+                   i + 1 < argc) {
+            char* end = NULL;
+            steady_warmup_ms = strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || steady_warmup_ms < 0) {
+                fprintf(stderr, "invalid --steady-warmup-ms value\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--control-ms") == 0 && i + 1 < argc) {
+            char* end = NULL;
+            control_ms = strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || control_ms < 0) {
+                fprintf(stderr, "invalid --control-ms value\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--steady-threads") == 0 &&
+                   i + 1 < argc) {
+            steady_threads_arg = argv[++i];
+        } else if (strcmp(argv[i], "--steady-workloads") == 0 &&
+                   i + 1 < argc) {
+            steady_workloads_arg = argv[++i];
         } else if (strcmp(argv[i], "--probe") == 0) {
             probe = 1;
         } else if (strcmp(argv[i], "--json") == 0) {
@@ -2328,6 +4133,116 @@ int main(int argc, char** argv) {
         }
         if (thread_count == 0) {
             fprintf(stderr, "--threads requires at least one value\n");
+            return 2;
+        }
+    }
+    steady_config scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    if (steady_ms > 0) {
+        if (steady_ms < 10) steady_ms = 10;
+        if (steady_ms > 60000) steady_ms = 60000;
+    }
+    scfg.enabled = steady_ms > 0;
+    scfg.duration_ms = (int)steady_ms;
+    if (steady_warmup_ms < 0) {
+        if (scfg.enabled) {
+            steady_warmup_ms = steady_ms / 5;
+            if (steady_warmup_ms < 10) steady_warmup_ms = 10;
+            if (steady_warmup_ms > steady_ms) steady_warmup_ms = steady_ms;
+        } else {
+            steady_warmup_ms = 0;
+        }
+    } else if (steady_warmup_ms > 60000) {
+        steady_warmup_ms = 60000;
+    }
+    scfg.warmup_ms = (int)steady_warmup_ms;
+    if (control_ms < 0) {
+        control_ms = scfg.enabled ? steady_ms : 0;
+    } else if (control_ms > 0) {
+        if (control_ms < 5) control_ms = 5;
+        if (control_ms > 60000) control_ms = 60000;
+    }
+    scfg.control_ms = (int)control_ms;
+    if (steady_threads_arg) {
+        char steady_copy[256];
+        (void)snprintf(steady_copy, sizeof(steady_copy), "%s",
+                       steady_threads_arg);
+        char* save_s = NULL;
+        for (char* tok = strtok_r(steady_copy, ",", &save_s); tok;
+             tok = strtok_r(NULL, ",", &save_s)) {
+            while (*tok == ' ') ++tok;
+            char* end = tok + strlen(tok);
+            while (end > tok && end[-1] == ' ') *--end = '\0';
+            if (*tok == '\0') continue;
+            char* num_end = NULL;
+            long value = strtol(tok, &num_end, 10);
+            if (!num_end || *num_end != '\0' || value < 1 ||
+                value > BENCH_MAX_THREADS) {
+                fprintf(stderr,
+                        "invalid --steady-threads entry '%s' (expected "
+                        "1..%d)\n",
+                        tok, BENCH_MAX_THREADS);
+                return 2;
+            }
+            if (scfg.thread_count >= BENCH_MAX_THREAD_MODES) {
+                fprintf(stderr,
+                        "too many --steady-threads entries (max %d)\n",
+                        BENCH_MAX_THREAD_MODES);
+                return 2;
+            }
+            int duplicate = 0;
+            for (int t = 0; t < scfg.thread_count; ++t) {
+                if (scfg.thread_counts[t] == (int)value) duplicate = 1;
+            }
+            if (!duplicate) {
+                scfg.thread_counts[scfg.thread_count++] = (int)value;
+            }
+        }
+        if (scfg.thread_count == 0) {
+            fprintf(stderr,
+                    "--steady-threads requires at least one value\n");
+            return 2;
+        }
+    } else {
+        scfg.thread_count = thread_count;
+        for (int t = 0; t < thread_count; ++t) {
+            scfg.thread_counts[t] = thread_counts[t];
+        }
+    }
+    scfg.workload_mask = 0xFFFFFFFFu;
+    if (steady_workloads_arg) {
+        scfg.workload_mask = 0u;
+        char workload_copy[512];
+        (void)snprintf(workload_copy, sizeof(workload_copy), "%s",
+                       steady_workloads_arg);
+        char* save_w = NULL;
+        for (char* tok = strtok_r(workload_copy, ",", &save_w); tok;
+             tok = strtok_r(NULL, ",", &save_w)) {
+            while (*tok == ' ') ++tok;
+            char* end = tok + strlen(tok);
+            while (end > tok && end[-1] == ' ') *--end = '\0';
+            if (*tok == '\0') continue;
+            if (strcmp(tok, "all") == 0) {
+                scfg.workload_mask = 0xFFFFFFFFu;
+                continue;
+            }
+            int found = 0;
+            for (unsigned w = 0u; w < BENCH_STEADY_WORKLOADS; ++w) {
+                if (strcmp(tok, k_steady_workload_names[w]) == 0) {
+                    scfg.workload_mask |= (1u << w);
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                fprintf(stderr, "unknown steady workload '%s'\n", tok);
+                return 2;
+            }
+        }
+        if (scfg.workload_mask == 0u) {
+            fprintf(stderr,
+                    "--steady-workloads requires at least one name or "
+                    "all\n");
             return 2;
         }
     }
@@ -2421,7 +4336,8 @@ int main(int argc, char** argv) {
     int status = 0;
     for (int i = 0; i < alloc_count; ++i) {
         if (!execute_runs(&allocs[i], operations, frag_blocks, warmup, runs,
-                          thread_counts, thread_count, &results[i])) {
+                          thread_counts, thread_count, &scfg,
+                          &results[i])) {
             status = 3;
             break;
         }

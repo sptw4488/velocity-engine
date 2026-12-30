@@ -103,17 +103,31 @@ Velocity Memory runs in a child linked directly against its C ABI and is include
 explicitly enabled. Any child failure, timeout or missing library is reported per allocator
 without affecting the parent or other children.
 
-Schema v5 `velocity-allocator-bench` is additive over v4: it preserves schema v4 fields
-(`--probe`, comma-separated `--threads LIST` multithread scaling with worker start gate,
-`scaling_vs_1_thread`, `scaling_efficiency`, `hot_small_class` and `cross_thread_free`
-contention, `partial_decommit_supported`/`partial_decommit_bytes`) and adds four
-deterministic contention workloads: `hot_small_classes` (rotating 16..128 B classes),
-`batched_handoff` (batched random-size SPSC ring), `remote_free_exchange` (bulk
-alloc/remote-free rounds with barriers) and `thread_churn` (repeated create/join waves
-exiting with populated caches). Default `--threads` is `1,2,4,8`; 16+ threads are accepted
-for oversubscription checks. `--probe` performs a tiny isolated load/use check
-for availability reporting. The allocator TSan build option is `VELOCITY_ENABLE_TSAN=ON`
-(mutually exclusive with ASan/UBSan); CI runs allocator TSan and opt-in shim jobs.
+Schema 6 `velocity-allocator-bench` is additive over schema 5: it preserves every
+schema-5 field, workload and deterministic seed (including schema-5's
+`hot_small_classes`, `batched_handoff`, `remote_free_exchange` and `thread_churn`
+contention workloads, schema-4's scaling fields and `partial_decommit_*` capability fields,
+and `--probe`) and always emits additive `steady_state` and `harness_control` objects that
+are disabled/empty by default. `--steady-ms` (positive clamps 10..60000, default 0)
+enables nine time-bounded sustained workloads with `--steady-warmup-ms`, `--steady-threads`
+and `--steady-workloads` (names or `all`): `same_thread_mixed`, `multi_class_mix`,
+`sustained_pressure`, `class_cache_cycle`, `mpmc_handoff_balanced`,
+`remote_free_exchange_sustained`, `pc_imbalance_producers`, `pc_imbalance_consumers` and
+`thread_churn_sustained`. Workers preallocate communication state (64-byte-aligned worker
+arguments, 64-op same-thread bursts, 320-byte padded 256-slot Vyukov-style MPMC batch
+queue with 16-block batches, 512-op barrier exchange rounds with a two-slot continue flag,
+per-burst time checks rather than per-operation barriers) and report rates, ns/call,
+scaling vs 1T/efficiency, Velocity snapshot/reclamation and `verify_ok`. `--control-ms`
+enables four allocator-free harness controls (`same_thread_metadata_only`,
+`mpmc_queue_only`, `exchange_barrier_only`, `thread_churn_create_join`) reported with
+`auto_subtracted: false`; they bound coordination cost and are never subtracted. Final
+Phase 19 measurements use identical statically linked harness binaries because the
+CMake-built benchmark links `libvelocityalloc.so` as a shared library (~17% per-call
+linkage artifact); this is disclosed and separate from allocator behavior. Default
+`--threads` remains `1,2,4,8`; 16+ threads are accepted for oversubscription checks. The
+allocator TSan build option is `VELOCITY_ENABLE_TSAN=ON` (mutually exclusive with
+ASan/UBSan); CI runs allocator TSan and opt-in shim jobs. Phase 19 made no allocator code
+change (`src/alloc/alloc.c` remains byte-identical to Phase 18).
 
 ## Experimental preload shim (opt-in target, never installed)
 `src/alloc/alloc_shim.c` builds only with `-DVELOCITY_BUILD_MEMORY_SHIM=ON` as

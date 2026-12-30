@@ -5,11 +5,15 @@ add_test(NAME core_unit COMMAND test_core)
 
 add_executable(test_alloc test_alloc.c)
 target_link_libraries(test_alloc PRIVATE velocity_alloc Threads::Threads)
+target_compile_definitions(test_alloc PRIVATE _GNU_SOURCE)
 add_test(NAME alloc_unit COMMAND test_alloc)
 add_test(NAME alloc_bench_smoke
   COMMAND velocity-allocator-bench --allocator velocity --operations 4000 --frag-blocks 256 --json)
 add_test(NAME alloc_bench_glibc_smoke
   COMMAND velocity-allocator-bench --allocator glibc --operations 4000 --frag-blocks 256 --json)
+add_test(NAME alloc_bench_steady_smoke
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/test_alloc_steady.sh
+    $<TARGET_FILE:velocity-allocator-bench>)
 
 add_test(NAME cli_config_validate
   COMMAND velocity config validate --config ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/valid.conf)
@@ -144,7 +148,7 @@ endif()
 # Label all tests by evidence category (see docs/TESTING.md).
 set_tests_properties(core_unit PROPERTIES LABELS "unit;fixture")
 set_tests_properties(alloc_unit PROPERTIES LABELS "unit;allocator")
-set_tests_properties(alloc_bench_smoke alloc_bench_glibc_smoke PROPERTIES LABELS "perf;allocator")
+set_tests_properties(alloc_bench_smoke alloc_bench_glibc_smoke alloc_bench_steady_smoke PROPERTIES LABELS "perf;allocator")
 foreach(t cli_config_validate cli_config_invalid cli_profile_list cli_doctor_json cli_report_json
     cli_monitor_smoke cli_benchmark_smoke cli_cpu_smoke cli_cpu_thread_perf_smoke cli_memory_smoke
     cli_gpu_smoke cli_frames_smoke cli_opt_bench_smoke cli_modes_bench_smoke cli_alloc_bench_smoke cli_monitor_json
