@@ -145,22 +145,11 @@ are in `docs/TESTING.md` and `BENCHMARK_RESULTS.md`; validation logs are in
   `test_install_lifecycle.sh`, `test_stability.sh`, CI workflow in `.github/workflows/ci.yml`.
 
 ## Next Steps (if continuing)
-- Velocity Memory now has major gains on ordinary TLS-hit and class-cache-cycle paths
-  (Phase 20: ordinary steady +12.8-23.7%, `class_cache_cycle` +25-644%, standard summary
-  +16-17%), but still trails tcmalloc-minimal/jemalloc in absolute steady throughput on
-  most workloads, and some contended 2T/4T MPMC/remote-exchange/P-C cells remain
-  near-neutral/mixed with high spread (16T oversubscribed `thread_churn_sustained` was
-  -1.7%). Remaining bottlenecks are contended TLS->global miss transitions, remote-free
-  overflow/flush and class-lock contention at 2T/4T, and thread-exit flush/reclamation work
-  in churn. Recommended Phase 21: separate slab metadata from block payloads to safely
-  evaluate partial-slab decommit/reclamation and reduce thread-exit flush cost (with new
-  layout/lifetime tests), and target 2T/4T remote-free contention only with
-  ownership/lifetime-preserving designs; preserve ABI v2, cap-16 ownership, seqlock/verify
-  stop-retry, flush/reclamation semantics and Phase 17-20 gains. Keep Profile B described
-  honestly as non-isolated; PSI absent, `perf record` blocked by `perf_event_paranoid=2`,
-  mimalloc unavailable and 16T oversubscribed on this host. Partial-slab `madvise` still
-  requires a slab/metadata layout redesign with new tests.
-- Investigate glibc-compatible shim edge cases only if an isolated evaluation need remains;
-  keep the shim experimental, uninstalled and never auto-injected.
-- Acquire AMD/NVIDIA hardware and real Proton game workload for pending validation.
-- Consider multi-hour soak test and CI packaging artifacts.
+
+1. **Phase 21 — profile before designing.** Use the unchanged Phase 20 implementation as the baseline. Record the exact commit, source hashes, harness source/binary, compiler flags and linkage for every run. Use the Profile A/B definitions already documented in `BENCHMARK_RESULTS.md`; Profile B is lower-background and reversed-order, not isolated. Run at least 10 interleaved A/A repetitions, report medians/spread/noise, and set regression thresholds before evaluating candidates.
+2. Use `perf`, `perf c2c` and lock-contention evidence where available. Explicitly report permission/hardware limitations (the recorded host had `perf_event_paranoid=2`, no PSI and no mimalloc). Do not change governor, clocks, scheduler, affinity, system tuning, or close desktop applications.
+3. Select at most two profile-supported allocator bottlenecks. For each, document workload, thread count, metric, observed signal vs A/A noise and a minimum justified improvement threshold. Defer other candidates. Phase 21 is profiling/design only; do not implement during this phase.
+4. Keep ABI v2 and all ownership/lifetime invariants: TLS cache cap 16, single-owner semantics, verify stop/retry, destructor flush, explicit flush, snapshots, verification, slab accounting/reclamation, and shim foreign-pointer delegation. A separate slab-metadata layout is only a candidate hypothesis, not an approved solution; prove lifetime/reclamation safety before any partial decommit.
+5. After Memory work is complete, develop separate native CPU and GPU optimization libraries. The current CPU/GPU core sources and Vulkan layer are diagnostics/telemetry/instrumentation; the repository does not yet build `libvelocitycpu.so` or `libvelocitygpu.so`.
+6. Defer real Proton/Vulkan game-performance testing until the Memory, CPU and GPU optimization libraries are implemented and validated. Keep component-level development benchmarks diagnostic; run the final comprehensive cross-component benchmark only after all planned components/optimizations are complete.
+7. Keep the allocator preload shim experimental, opt-in, uninstalled and never auto-injected. Do not replace system glibc or the system dynamic linker.

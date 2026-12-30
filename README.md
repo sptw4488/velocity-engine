@@ -3,9 +3,16 @@
 Modular, low-overhead Linux gaming diagnostics and optimization framework.
 **Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
 
-Status: **0.2.0-rc2** (Phases 0–20 work in progress toward 0.3). 37/37 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 34/34, Clang TSan passes `alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke` and `alloc_bench_steady_smoke` (4/4), and the optional experimental shim build (`-DVELOCITY_BUILD_MEMORY_SHIM=ON`) adds a self-test and passes 38/38.
+Status: **0.2.0-rc2**. Phases 0–20 delivered; Phase 21 is in preparation (profiling/design gate not yet executed). 37/37 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 34/34, Clang TSan passes `alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke` and `alloc_bench_steady_smoke` (4/4), and the optional experimental shim build (`-DVELOCITY_BUILD_MEMORY_SHIM=ON`) adds a self-test and passes 38/38.
 Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
 A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking, with per-thread stats, single-owner seqlock TLS caches, contention-adaptive miss pacing, remote-free overflow batching with padded class spinlocks, burst-friendly slab sizing, safe idle-slab reclamation, a versioned snapshot/verification ABI (verify stop/retry strict metadata scan), repeated-run scaling/contention and sustained steady-state benchmarks, and explicitly opt-in isolated child-process evaluation (`velocity memory-eval`). It does **not** replace the system allocator, and its experimental preload shim is never installed or injected automatically.
+
+## Development status
+
+- **Delivered:** Phases 0–20, including the standalone Velocity Memory allocator prototype and its Phase 20 validation. This does not make it a production or system-wide `malloc` replacement.
+- **Current work:** Phase 21 preparation. The next step is to profile the unchanged Phase 20 build and establish repeatable interleaved A/A measurements (at least 10 repetitions) before selecting at most two allocator bottlenecks. Phase 21 profiling has not yet produced results or code changes.
+- **CPU/GPU direction:** Current CPU and GPU modules provide diagnostics and telemetry. The repository does not yet build independent native CPU or GPU optimization shared libraries; those remain planned.
+- **Game validation:** Real Proton game-performance testing is deferred until the planned Memory, CPU and GPU optimization components are implemented and validated. No FPS or game-performance uplift is claimed.
 
 ## Build
 

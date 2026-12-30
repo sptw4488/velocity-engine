@@ -2,6 +2,10 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
+### Documentation
+- Clarified that Phases 0–20 are delivered, Phase 21 is a profile-first allocator investigation with no profiling results or implementation yet, and native CPU/GPU optimization shared libraries remain planned rather than implemented.
+- Recorded the profile-gated workflow, A/A repeatability requirement, preserved allocator ABI/ownership constraints, and deferred Proton game validation/final cross-component benchmark.
+
 ## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation, Phase 17 performance + Phase 18 cross-thread performance + Phase 19 steady-state validation + Phase 20 deep allocator optimization
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,

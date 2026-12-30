@@ -697,3 +697,15 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   reduce thread-exit flush/reclamation cost; target 2T/4T remote-free contention only with
   ownership/lifetime-preserving designs; keep A/B/16T profiling honest about desktop noise
   and harness controls.
+
+## Session 17 — Phase 21 Preparation and Native-Library Roadmap Alignment (2026-12-30)
+
+- Documentation-only update. No allocator, CPU, GPU, runtime or benchmark code changed in this session; no new tests or performance measurements were run.
+- Verified GitHub `main` at `8964c09814afc03be9856aa0cf72873c3766ee52` (Phase 20 CI verification record), directly following Phase 20 implementation commit `6c960ba7f19e411bc86a93462aa9fdef7a85eacd`. Phase 20 remains the latest implemented allocator phase; its recorded CI run passed 8/8 jobs.
+- **Phase 21 has not yet produced profiling results or implementation changes.** Its entry gate is to profile the unchanged Phase 20 build first, capture exact source/harness/compiler/linkage identity, and run at least 10 interleaved A/A repetitions before proposing optimizations. Report medians, spread and measurement noise; define regression thresholds before comparing candidates.
+- Use the existing Profile A/B definitions in `BENCHMARK_RESULTS.md` and `docs/TESTING.md`: Profile A is the active desktop profile; Profile B is a lower-background, reversed-order reference and is **not isolated**. Do not invent or silently redefine either profile. 16T remains optional oversubscribed stress on this 4C/8T host, not a normal scaling point.
+- Profile with available `perf`, `perf c2c` and lock-contention evidence where permissions and hardware support it. Record unavailable counters/tools explicitly; do not weaken system security settings, change governors/clocks/schedulers/affinity, or close the user's applications to improve benchmark results.
+- Select no more than two bottlenecks, and only when profiling supports them. For each, record the workload, thread count, measured metric, A/A noise and a minimum improvement threshold justified by that evidence. Defer all other candidates. Phase 21 is profiling/design only; implementation belongs after a design is accepted.
+- Preserve allocator ABI v2, public API, TLS cache cap 16 and ownership, seqlock/verify stop-retry behavior, destructor flushing, explicit cache flush, snapshots, verification, slab accounting/reclamation, and experimental shim foreign-pointer delegation. Any future metadata/layout redesign must prove lifetime, reclamation and partial-decommit safety before use.
+- The current build contains `libvelocityalloc.so`; it does not contain independent `libvelocitycpu.so` or `libvelocitygpu.so` targets. Existing CPU/GPU core and Vulkan sources are diagnostics/telemetry/instrumentation, not native CPU/GPU optimization libraries.
+- Real Proton game-performance testing remains deferred until the planned Memory, CPU and GPU optimization components are implemented and validated. No game/FPS uplift is claimed. The final comprehensive cross-component benchmark remains postponed until that work is complete.

@@ -24,6 +24,12 @@
 | 19 | Velocity Memory Steady-State Validation: schema v6 additive steady workloads + harness-only controls, reliable warm-up/sustained measurements, allocation-miss/multi-class/P-C/churn attribution, rejected deferred-`munmap` candidate, Phase 19 multi-class test + steady smoke/CI, final profile A/B + 16T matrix, docs | Done |
 | 20 | Velocity Memory Allocator Deep Optimization: owner-seqlock TLS cache publication with verify stop/retry, contention-adaptive miss pacing, validation-only refactor, burst-friendly slab sizing for ≤4096 B payload classes, Phase 20 race/burst tests, full A/B/16T matrix + docs | Done |
 
+| 21 | Velocity Memory profile-first investigation: capture the unchanged Phase 20 baseline, establish interleaved A/A repeatability (≥10 repetitions), profile lock/cache/remote-free paths, select at most two measured bottlenecks, and produce a design without implementation | Preparation; baseline profiling not yet run |
+| 22 | Velocity Memory follow-through: implement only an accepted Phase 21 design; preserve ABI v2, cache ownership/cap-16 semantics, TLS destructor/flush, snapshot/verify, slab accounting/reclamation and shim delegation | Planned |
+| 23 | Native CPU optimization library: separate opt-in shared library, explicit ABI, workload-specific benchmarks, correctness and compatibility validation | Planned |
+| 24 | Native GPU optimization library: separate opt-in shared library, explicit ABI, hardware/driver-aware validation and workload-specific benchmarks | Planned |
+| 25 | Cross-component validation and Proton/Vulkan real-game testing after Memory, CPU and GPU libraries are implemented and validated; final comprehensive benchmark | Deferred until Phases 22–24 are complete |
+
 ## Remaining / pending hardware validation (explicitly not claimed)
 - AMD GPU telemetry (amdgpu) on real hardware.
 - NVIDIA GPU telemetry (NVML) and NVIDIA Vulkan driver.

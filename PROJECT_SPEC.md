@@ -20,6 +20,16 @@ Modular, low-overhead Linux gaming diagnostics and optimization framework.
 - No placebo tweaks or unsupported claims. Every optimization: purpose, compatibility, rollback, benchmark evidence.
 - Report limitations rather than faking functionality.
 
+## Native Optimization Library Roadmap
+
+The long-term target is a set of native, user-space optimization libraries for Memory, CPU and GPU. Each component must remain independently buildable, testable and opt-in, with an explicit ABI and workload-specific evidence.
+
+- **Memory:** `libvelocityalloc.so` exists as a standalone allocator prototype (C ABI v2), developed through Phase 20. It remains experimental and is not the process-wide allocator. Phase 21 starts with profiling and design; no new optimization is accepted without measured evidence and correctness/lifetime tests.
+- **CPU:** a dedicated native CPU optimization shared library is planned, but does not exist in the current build. The existing CPU core sources implement diagnostics, not that optimization library.
+- **GPU:** a dedicated native GPU optimization shared library is planned, but does not exist in the current build. The existing GPU core and Vulkan layer provide telemetry/instrumentation, not that optimization library.
+
+Do not replace glibc, the system allocator or the dynamic linker. Do not automatically preload or inject these components into applications. Benchmark each library against relevant baselines for its own workloads, report variance and regressions, and preserve compatibility. During development, benchmarks are diagnostic/regression gates; the final comprehensive cross-component benchmark is deferred until all planned libraries and optimizations are complete. Real Proton game-performance validation is also deferred until the Memory, CPU and GPU components are implemented and validated.
+
 ## Portability
 Runtime capability detection. Modular backends: Intel/AMD/NVIDIA GPUs, i915/xe/amdgpu/NVIDIA drivers, ANV/RADV/NVIDIA Vulkan, GLX/EGL, native/Steam/Proton/Wine/DXVK/VKD3D-Proton. Multiple CPU architectures where APIs/toolchains permit. Missing capabilities must not break the framework.
 
