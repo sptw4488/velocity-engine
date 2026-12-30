@@ -1892,6 +1892,246 @@ static void test_phase19_multiclass_concurrent_flow(void) {
     }
 }
 
+struct p20_block {
+    unsigned char* ptr;
+    size_t size;
+};
+
+struct p20_free_arg {
+    struct p20_block* blocks;
+    size_t begin;
+    size_t end;
+    int flush_periodically;
+    _Atomic int* done;
+    uint64_t failures;
+};
+
+static void* p20_free_worker(void* raw) {
+    struct p20_free_arg* w = (struct p20_free_arg*)raw;
+    for (size_t i = w->begin; i < w->end; ++i) {
+        unsigned char* p = w->blocks[i].ptr;
+        size_t size = w->blocks[i].size;
+        if (!p || size < 2u) {
+            ++w->failures;
+            continue;
+        }
+        if (p[0] != 0x6B || p[size - 1u] != 0xB6) ++w->failures;
+        velocity_alloc_free(p);
+        if (w->flush_periodically && (i % 24u) == 0u) {
+            (void)velocity_alloc_flush_thread_cache();
+        }
+    }
+    atomic_fetch_add_explicit(w->done, 1, memory_order_release);
+    return NULL;
+}
+
+struct p20_hot_arg {
+    int id;
+    int rounds;
+    uint64_t failures;
+};
+
+static void* p20_hot_worker(void* raw) {
+    struct p20_hot_arg* w = (struct p20_hot_arg*)raw;
+    static const size_t sizes[4] = {64u, 384u, 1024u, 4096u};
+    enum { BURST = 20 };
+    unsigned char* ptrs[BURST];
+    for (int round = 0; round < w->rounds; ++round) {
+        size_t size = sizes[((size_t)round + (size_t)w->id) & 3u];
+        unsigned char head = (unsigned char)(0x30 + w->id);
+        unsigned char tail = (unsigned char)(0xC0 + w->id);
+        for (int i = 0; i < BURST; ++i) {
+            unsigned char* p =
+                (unsigned char*)velocity_alloc_malloc(size);
+            if (!p) {
+                ++w->failures;
+                ptrs[i] = NULL;
+                continue;
+            }
+            p[0] = head;
+            p[size - 1u] = tail;
+            ptrs[i] = p;
+        }
+        for (int i = 0; i < BURST; ++i) {
+            unsigned char* p = ptrs[i];
+            if (!p) continue;
+            if (p[0] != head || p[size - 1u] != tail) ++w->failures;
+            velocity_alloc_free(p);
+        }
+        if ((round % 13) == 0) {
+            (void)velocity_alloc_flush_thread_cache();
+        }
+    }
+    return NULL;
+}
+
+static void test_phase20_verify_stop_and_cache_paths(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+    CHECK(base.slabs_current == 0u);
+    verify_ok();
+
+    /* Remote frees overflowing a populated worker cache and periodic worker
+       flushes race repeated verify stop/retry scans. */
+    enum { BLOCKS = 400 };
+    static struct p20_block blocks[BLOCKS];
+    for (int i = 0; i < BLOCKS; ++i) {
+        size_t size = 512u;
+        unsigned char* p = (unsigned char*)velocity_alloc_malloc(size);
+        CHECK(p != NULL);
+        if (p) {
+            p[0] = 0x6B;
+            p[size - 1u] = 0xB6;
+        }
+        blocks[i].ptr = p;
+        blocks[i].size = size;
+    }
+    _Atomic int done = 0;
+    struct p20_free_arg fargs[2];
+    pthread_t free_threads[2];
+    for (int t = 0; t < 2; ++t) {
+        fargs[t].blocks = blocks;
+        fargs[t].begin = (size_t)t * (BLOCKS / 2);
+        fargs[t].end = (size_t)(t + 1) * (BLOCKS / 2);
+        fargs[t].flush_periodically = (t == 0);
+        fargs[t].done = &done;
+        fargs[t].failures = 0u;
+        CHECK(pthread_create(&free_threads[t], NULL, p20_free_worker,
+                             &fargs[t]) == 0);
+    }
+    unsigned verifies = 0u;
+    while (atomic_load_explicit(&done, memory_order_acquire) < 2) {
+        velocity_alloc_snapshot snap;
+        snapshot_ok(&snap);
+        CHECK(snap.slabs_current <= snap.slabs_mapped_total);
+        CHECK(snap.slab_bytes_current <= snap.slab_bytes_mapped_total);
+        verify_ok();
+        ++verifies;
+        sched_yield();
+    }
+    CHECK(verifies > 0u);
+    for (int t = 0; t < 2; ++t) {
+        pthread_join(free_threads[t], NULL);
+        CHECK(fargs[t].failures == 0u);
+    }
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot freed;
+    snapshot_ok(&freed);
+    CHECK(freed.live_allocations == 0u);
+    CHECK(freed.cached_blocks == 0u);
+    CHECK(freed.slabs_current == 0u);
+    CHECK(freed.mapped_bytes_current == 0u);
+    verify_ok();
+
+    /* Hot TLS pop/push/overflow/flush paths and thread-exit destructors race
+       repeated verify scans and stop/fallback transitions. */
+    enum { HOT = 4, EXITS = 12, ROUNDS = 180 };
+    pthread_t hot[4];
+    struct p20_hot_arg hargs[HOT];
+    for (int t = 0; t < HOT; ++t) {
+        hargs[t].id = t;
+        hargs[t].rounds = ROUNDS;
+        hargs[t].failures = 0u;
+        CHECK(pthread_create(&hot[t], NULL, p20_hot_worker,
+                             &hargs[t]) == 0);
+    }
+    pthread_t exits[EXITS];
+    for (int t = 0; t < EXITS; ++t) {
+        CHECK(pthread_create(&exits[t], NULL, tls_exit_worker,
+                             (void*)(uintptr_t)(t + 1)) == 0);
+    }
+    for (int iter = 0; iter < 60; ++iter) {
+        velocity_alloc_snapshot snap;
+        snapshot_ok(&snap);
+        CHECK(snap.slabs_current <= snap.slabs_mapped_total);
+        CHECK(snap.slab_bytes_current <= snap.slab_bytes_mapped_total);
+        verify_ok();
+        if ((iter & 7) == 0) {
+            unsigned char* p =
+                (unsigned char*)velocity_alloc_malloc(1024u);
+            CHECK(p != NULL);
+            if (p) {
+                p[0] = 0x41;
+                p[1023] = 0x14;
+                CHECK(p[0] == 0x41 && p[1023] == 0x14);
+                velocity_alloc_free(p);
+            }
+        }
+        sched_yield();
+    }
+    for (int t = 0; t < HOT; ++t) {
+        pthread_join(hot[t], NULL);
+        CHECK(hargs[t].failures == 0u);
+    }
+    for (int t = 0; t < EXITS; ++t) pthread_join(exits[t], NULL);
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.bytes_live == 0u);
+    CHECK(end.bytes_usable_live == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.slab_bytes_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
+static void test_phase20_slab_burst_reclamation(void) {
+    (void)velocity_alloc_flush_thread_cache();
+    velocity_alloc_snapshot base;
+    snapshot_ok(&base);
+    CHECK(base.live_allocations == 0u);
+    CHECK(base.slabs_current == 0u);
+    verify_ok();
+
+    enum { CLASSES = 3, BLOCKS = 64 };
+    static const size_t sizes[CLASSES] = {1024u, 2048u, 4096u};
+    unsigned char* ptrs[CLASSES][BLOCKS];
+    for (int c = 0; c < CLASSES; ++c) {
+        for (int i = 0; i < BLOCKS; ++i) {
+            unsigned char* p =
+                (unsigned char*)velocity_alloc_malloc(sizes[c]);
+            CHECK(p != NULL);
+            ptrs[c][i] = p;
+            if (p) {
+                p[0] = (unsigned char)(0x20 + c);
+                p[sizes[c] - 1u] = (unsigned char)(0xD0 + c);
+            }
+        }
+    }
+    velocity_alloc_snapshot peak;
+    snapshot_ok(&peak);
+    CHECK(peak.live_allocations == (uint64_t)(CLASSES * BLOCKS));
+    /* One slab per tested class must fit a 64-block burst without churn. */
+    CHECK(peak.slabs_current == (uint64_t)CLASSES);
+    verify_ok();
+
+    for (int c = 0; c < CLASSES; ++c) {
+        for (int i = 0; i < BLOCKS; ++i) {
+            unsigned char* p = ptrs[c][i];
+            if (!p) continue;
+            CHECK(p[0] == (unsigned char)(0x20 + c));
+            CHECK(p[sizes[c] - 1u] == (unsigned char)(0xD0 + c));
+            velocity_alloc_free(p);
+        }
+    }
+    /* Same-thread frees retain the cap-16 blocks per class in TLS caches;
+       flushing returns all 48 and reclaims all three slabs. */
+    uint64_t moved = velocity_alloc_flush_thread_cache();
+    CHECK(moved == 48u);
+    velocity_alloc_snapshot end;
+    snapshot_ok(&end);
+    CHECK(end.live_allocations == 0u);
+    CHECK(end.cached_blocks == 0u);
+    CHECK(end.slabs_current == 0u);
+    CHECK(end.slab_bytes_current == 0u);
+    CHECK(end.mapped_bytes_current == 0u);
+    verify_ok();
+}
+
 int main(void) {
     CHECK(velocity_alloc_abi_version() == VELOCITY_ALLOC_ABI_VERSION);
     test_basic_sizes();
@@ -1919,6 +2159,8 @@ int main(void) {
     test_phase18_multiproducer_multiconsumer();
     test_phase18_remote_reclamation_and_churn();
     test_phase19_multiclass_concurrent_flow();
+    test_phase20_verify_stop_and_cache_paths();
+    test_phase20_slab_burst_reclamation();
 
     velocity_alloc_stats final_stats;
     velocity_alloc_get_stats(&final_stats);

@@ -77,7 +77,10 @@ hold at most one class lock or one cache lock, and flush acquires class then cac
 deadlock freedom. Verification checks metadata/free-list/cache/accounting invariants but only
 for allocator-owned memory; it does not promise safe validation of arbitrary/unmapped pointers.
 No partial-slab `madvise` decommit is implemented; reclamation is whole-slab and requires
-fully idle state.
+fully idle state. Historical note: Phase 20 superseded the per-cache spin locks with
+single-owner seqlock publication and a verify stop/retry scan; the current lock order is
+class locks ascending -> registry lock with no cache locks (see TD-026). Reclamation,
+`outstanding` accounting and the whole-slab-only rule are unchanged.
 
 ## TD-017 Allocator benchmark methodology (schema v2)
 The benchmark uses deterministic seeded workloads shared across allocators, an explicit
@@ -134,7 +137,10 @@ immutable small-block fields alone; uses 64-byte-padded per-class mutexes, cache
 state and O(1) `class_for_size`. The per-cache spin lock is retained because verification
 freezes all caches under lock order class locks ascending -> registry -> cache locks; removing
 it or switching to lock-free caches requires redesigning verification and changed documented
-cache semantics, which was rejected for Phase 17. Batch refill/flush and flush-on-overflow
+cache semantics, which was rejected for Phase 17. Historical note: Phase 20 replaced the
+per-operation cache spin lock with owner-seqlock publication and verify stop/retry (TD-026);
+Phase 17's layout/stats decisions and the rejected batch refill/flush semantics remain.
+Batch refill/flush and flush-on-overflow
 were also rejected because existing tests encode single-block cache cap-16 ownership/flush
 semantics. Partial-slab page `madvise` decommit is rejected as unsafe with the current
 layout: slab descriptors are embedded at mapping bases, free-list links live in freed block
@@ -166,7 +172,10 @@ one-block global push, preserving cap-16/ownership semantics, slab `outstanding`
 cache-flush/reclamation behavior, snapshot/verify and ABI v2. Class locks are 64-byte-padded
 atomic spinlocks (`vel_class_lock`: atomic exchange acquire, relaxed spin with pause and
 `sched_yield` after 128 spins, release unlock) preserving lock order class locks ascending
--> registry -> cache locks. Stale/reused TLS tokens safely degrade to the same-thread path.
+-> registry -> cache locks. Historical note: Phase 20 removed the cache lock from owner
+pop/push and changed verification to the stop/retry protocol and lock order class locks
+ascending -> registry with no cache locks (TD-026); remote-free batching and token semantics
+are unchanged. Stale/reused TLS tokens safely degrade to the same-thread path.
 Class-only spinlocks without batching were rejected (no consistent standard gain; legacy
 ring collapse unchanged); batch TLS refill, same-thread batch flush and owner-aware
 remote-free-into-allocator-cache were rejected because they change documented cache
@@ -236,3 +245,79 @@ TLS refill, same-thread batch flush, owner-aware remote-free-into-allocator-cach
 partial-slab `madvise`). Phase 20 should target allocation-miss/global-path and per-class
 synchronization in handoff/remote-free workloads, class cache overflow/drain behavior and
 thread-exit flush/reclamation only with a full correctness/lifetime design.
+
+## TD-026 Phase 20 owner-seqlock TLS caches, adaptive miss pacing and slab burst sizing
+Policy: no success claim smaller than observed variance; only changes that improve
+allocator-owned cost without regressing ordinary paths, ownership/lifetime guarantees or
+reclamation are retained.
+
+Decision: replace the per-thread cache's per-operation spin lock with single-owner seqlock
+publication, keep cross-thread cache mutations serialized by the existing class lock, and
+retain strict verification through a stop/retry protocol.
+- Each `vel_tls_cache` has atomic `entries`/`count`, an atomic `seq`, a `stop` flag, and a
+  verify-only `verify_seq` scratch field. Owner pop/push executes under its own seqlock:
+  store odd `seq` + release fence, mutate entry/count/header, release-store even `seq+2`.
+  Snapshot does not read cache slots and remains momentarily approximate for gauges under
+  owner mutation; verification is the strict ownership/lifetime check.
+- Lock order remains class locks ascending -> registry lock. Owner pop/push takes no class,
+  registry or cache lock. Flush, remote-overflow batching and thread-exit destructor still
+  take the relevant class lock, which serializes them against verify's all-class region.
+- `velocity_alloc_verify` locks all classes, locks the registry, sets every registered
+  cache's `stop=1`, clears per-slab `verify_cached`, and attempts a complete cache snapshot
+  plus slab/free-list/metadata scan. Caches whose `seq` is odd or changes during the attempt
+  invalidate the attempt and the whole scan retries until every visited cache has a stable,
+  even sequence across the complete scan. Stopped caches return miss/overflow fallbacks so
+  their owners fall through to the class-lock path (blocking behind verify) until `stop` is
+  cleared. This prevents livelock/ownership races without resurrecting a per-op cache lock.
+- `stop` is acquire-checked on owner pop/push; no new cache operation starts after verify
+  observes a stable attempt, and any in-flight operation is caught by the sequence change.
+- Validation-only refactor: free/aligned/realloc paths validate `VEL_MAGIC_ACTIVE` once and
+  share a `release_active_block` helper; realloc and `usable_size_active` skip a duplicate
+  magic load on a header already validated in the same call. No API or invalid-free count
+  behavior changes.
+- Flush and remote-overflow flush drain entries using a local count and publish the final
+  cache count once (`0` or `1` after retaining the new remote-free block), reducing repeated
+  count stores while class lock excludes verify. Slab `outstanding` decrement in
+  `slab_push_global_locked` is unconditional (every pushed block was counted in outstanding;
+  the old `> 0` guard could mask accounting corruption rather than preserve reclamation).
+- Slab sizing: `target_blocks = payload <= 4096 ? 64 : 8` with the existing 64 KiB floor and
+  4 KiB alignment. Baseline 8-block sizing with the 64 KiB floor yielded only ~62/31/15
+  blocks for 1024/2048/4096 B classes, so 64-op alloc/free bursts forced repeated slab
+  map/reclaim cycles and class-lock transitions (dominant cost in `class_cache_cycle` and
+  related overflow patterns). Smaller classes already hit the 64 KiB floor; classes >4096 B
+  keep 8-block sizing to bound RSS. Tradeoff measured and disclosed: at most ~0.27–0.32 MB
+  extra peak RSS on the 2048-block fragmentation workload (usable overhead ratio unchanged,
+  full reclamation and zero retained bytes unchanged); the standard summary at 4096 blocks
+  showed slightly fewer peak slabs/bytes and similar/lower peak RSS.
+- Contention-adaptive miss pacing: when `class_lock()` sees contention it sets the calling
+  thread's TLS `miss_pace` flag. `tls_pop_block` on an empty cache for such a thread performs
+  an atomic exchange on `miss_pace` before returning a miss (serializing the TLS->global
+  transition for threads that already observed class-lock contention). Uncontended and
+  single-thread paths pay only the initial cache check and never execute the exchange; this
+  avoids the ~17% `class_cache_cycle` single-thread cost measured for an always-on barrier
+  while preventing contended miss lock convoys.
+
+Rejected/abandoned Phase 20 candidates (disposable copies under `/tmp/opencode/p20`, not in
+repository unless noted):
+- Batch TLS refill changed cache-ownership/lifetime test expectations
+  (`tests/test_alloc.c:556/557` and `1449/1450/1451` failed) and was rejected rather than
+  weakening tests.
+- Ticket/MCS/pthread mutex class locks, TTAS/spin/yield variants and layout-shift tuning did
+  not consistently beat the padded atomic spinlock across workloads.
+- Deferred/reclaim-deferral and same-thread batch flush either changed reclamation/lifetime
+  semantics or regressed sustained churn/exchange (extending Phase 19 findings).
+- Owner-aware remote-free-into-allocator-cache requires dereferencing/locking another
+  thread's cache lifetime and was rejected as an ownership-safety change.
+- Partial-slab `madvise` remains unsafe with embedded slab descriptors, inline free-list
+  links, page-straddling blocks and readable TLS-cached headers; not implemented.
+- Lock-removal-only isolation candidate regressed paired `mpmc_handoff_balanced` (-11.5%),
+  showing that removing synchronization without pacing/overflow fixes is not sufficient.
+- Validation-only refactor alone, pop-miss pause variants and always-on pop-miss
+  barrier/fence: always-on fence cost ~17% at 1T `class_cache_cycle`; adaptive contended-only
+  pacing was retained instead.
+
+Verified Phase 20 behavior: ABI v2, public structures, cap-16 cache semantics, ownership,
+snapshot/verify APIs, flush/thread-exit reclamation, stats and opt-in shim delegation are
+unchanged. New tests cover verify stop/retry races with remote overflow/flush/TLS-exit/hot
+paths and 64-block slab burst reclamation for 1024/2048/4096 B. Full benchmark/verification
+evidence is recorded in `BENCHMARK_RESULTS.md` and `docs/TESTING.md`.

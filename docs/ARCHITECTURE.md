@@ -40,10 +40,22 @@ map to 16-byte-granularity size classes carved from mmap-backed 64 KiB+ slabs; e
 embeds its descriptor and owns a per-slab global free list, and every block has a 32-byte
 header with magic/class/requested metadata for realloc, usable size and double-free detection.
 
-Freed blocks go through per-thread caches (capacity 16/class, protected by a small spin lock
-visible to snapshot/verify/flush) and overflow to per-slab global free lists under 64-byte
-padded per-class atomic spinlocks; pthread key destructors flush caches and fold per-thread
-stats on thread exit. Small blocks carry the allocating thread-cache token as a hint
+Freed blocks go through per-thread caches (capacity 16/class) and overflow to per-slab
+global free lists under 64-byte padded per-class atomic spinlocks; pthread key destructors
+flush caches and fold per-thread stats on thread exit. Phase 20 replaces the per-operation
+cache spin lock with a single-owner sequence counter (seqlock) protocol: owner pop/push
+publishes odd/even `seq` with release ordering while verify snapshots caches in read mode
+and retries the complete cache+slab scan on any sequence change. Verify sets every cache's
+`stop` flag under all class locks and the registry lock; stopped caches fall back to the
+global path until verify clears the flags, and flush/overflow/destructor cache mutations are
+serialized by the class lock holding the same lock order as verify. Owner pop/push checks
+`stop` and otherwise uses only atomic cache accesses, with no per-operation lock or fence
+beyond the seqlock's release/acquire ordering. Class-lock contention sets a TLS `miss_pace`
+flag; only threads that observed contention execute a serializing exchange at the TLS->global
+miss transition to avoid a lock convoy, while uncontended single-thread paths pay nothing.
+Small-block slab sizing keeps 64 blocks per slab for payload classes up to 4096 B (larger
+classes retain 8-block sizing; all slabs keep the 64 KiB floor) so a 64-op burst fits one
+slab without map/reclaim churn. Small blocks carry the allocating thread-cache token as a hint
 (compared only for pointer inequality, never dereferenced): when a remote free overflows a
 full cache, the freeing thread flushes the whole class cache (<=16 blocks) under one class
 lock and retains the new block as cache entry 0, preserving the cap-16/ownership semantics;
@@ -59,8 +71,9 @@ fast path; size-class lookup (`class_for_size`) is O(1); small-block headers use
 on pop/push. Phase 18 adds remote-free overflow batching plus 64-byte-padded class
 spinlocks, publishing the TLS-cache token before ACTIVE release and reading it after ACTIVE
 acquire; verification/snapshot ignore the token and stale/reused tokens safely degrade to
-the same-thread overflow path. Verification freezes caches in lock order class locks ascending -> registry ->
-cache locks. Partially used slabs stay mapped; partial-slab page `madvise` decommit is
+the same-thread overflow path. Verification lock order is class locks ascending -> registry
+(no cache locks remain); owner operations are validated by the per-cache seqlock retry loop.
+Partially used slabs stay mapped; partial-slab page `madvise` decommit is
 deliberately not implemented because embedded slab descriptors, inline free-list links in
 freed payloads, potentially page-straddling blocks, and TLS-cached headers that must remain
 readable for verification make page decommit unsafe without a layout redesign. Only fully
@@ -72,8 +85,11 @@ base).
 `velocity_alloc_snapshot_get` returns a versioned, lock-safe snapshot of live/cached/retained
 bytes, fragmentation, slab/large/mapped/reclaimed accounting and counters without performing
 allocations; `velocity_alloc_verify` checks slab/class geometry, free-list and cache ownership,
-and accounting under the same lock ordering (class locks ascending -> registry -> cache locks)
-and returns a status plus first-error report. Verification inspects allocator metadata only and
+and accounting under class locks ascending -> registry plus the stop/seqlock cache scan retry
+protocol and returns a status plus first-error report. Snapshot remains lock-safe and
+momentarily approximate for live/cached gauges under concurrent owner pop/push because it
+does not read cache slots or stop owners; verification is the strict ownership/lifetime check.
+Verification inspects allocator metadata only and
 does not claim arbitrary/unmapped pointers are safe to pass. This module is not linked into
 `libvelocity.so`, is not the CLI allocator, and does not interpose `malloc`/`free`;
 `velocity-allocator-bench` measures it directly (latency, throughput, usable-overhead
@@ -121,13 +137,18 @@ scaling vs 1T/efficiency, Velocity snapshot/reclamation and `verify_ok`. `--cont
 enables four allocator-free harness controls (`same_thread_metadata_only`,
 `mpmc_queue_only`, `exchange_barrier_only`, `thread_churn_create_join`) reported with
 `auto_subtracted: false`; they bound coordination cost and are never subtracted. Final
-Phase 19 measurements use identical statically linked harness binaries because the
-CMake-built benchmark links `libvelocityalloc.so` as a shared library (~17% per-call
-linkage artifact); this is disclosed and separate from allocator behavior. Default
+Phase 19 and Phase 20 measurements use identical statically linked harness binaries
+because the CMake-built benchmark links `libvelocityalloc.so` as a shared library
+(~17% per-call linkage artifact); this is disclosed and separate from allocator behavior.
+Default
 `--threads` remains `1,2,4,8`; 16+ threads are accepted for oversubscription checks. The
 allocator TSan build option is `VELOCITY_ENABLE_TSAN=ON` (mutually exclusive with
 ASan/UBSan); CI runs allocator TSan and opt-in shim jobs. Phase 19 made no allocator code
-change (`src/alloc/alloc.c` remains byte-identical to Phase 18).
+change (`src/alloc/alloc.c` remains byte-identical to Phase 18). Phase 20 changes only
+`src/alloc/alloc.c` (owner-seqlock TLS caches, verify stop/retry, contention-adaptive miss
+pacing, 64-block slab sizing for payload <= 4096 B, unconditional `outstanding` decrement)
+and targeted Phase 20 tests; ABI v2, public structures, cap-16 ownership, flush/reclamation,
+snapshot/verify APIs, stats and shim delegation remain unchanged.
 
 ## Experimental preload shim (opt-in target, never installed)
 `src/alloc/alloc_shim.c` builds only with `-DVELOCITY_BUILD_MEMORY_SHIM=ON` as

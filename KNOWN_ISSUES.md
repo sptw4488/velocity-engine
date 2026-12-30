@@ -35,6 +35,19 @@
   identical statically linked harness binaries to avoid the ~17% per-call shared-library
   linkage artifact of the CMake benchmark binary; that is a measurement artifact, not an
   allocator difference. No claim smaller than observed spread is made.
+- Phase 20 matrix conditions: Profile A and B each ran 5 independent reps x 6 allocators
+  with desktop apps left running and no system/power tuning; 16T oversubscribed stress ran
+  only 2 reps. Observed spread reached 44.8% (Velocity `class_cache_cycle` 8T Profile B);
+  standard-summary throughput spread was 5.9% (A) / 24.0% (B) for P20 vs 1.7% / 1.5% for
+  P19, including one Profile B rep-2 ambient-load outlier (28.72 vs 37.50-37.74 M logical
+  ops/s). The 16T summary used 1 thread x 1000 ops x 1 run, so its P99/P95 tails are noisy
+  and not acceptance evidence (P20 malloc P99 66,756 ns vs P19 38,263 ns while P95 improved
+  277 vs 31,364 ns); its RSS at peak/slab bytes are also higher (4,514 vs 3,760 kB;
+  2,297,856 vs 1,507,328 B, 23 slabs both). A 3-rep 2048-block memory run showed the
+  1024-4096 B slab-sizing tradeoff (+4.6% slab bytes, +3.3% RSS at peak, +4.0% VmHWM final;
+  usable overhead unchanged, full reclamation). The `max spread` columns in
+  `BENCHMARK_RESULTS.md` are the maximum relative half-range across all summary fields,
+  not just throughput.
 
 ## Phase 12 audit notes
 - Vulkan present-interval statistics are global across queues; multiple queues interleave
@@ -61,34 +74,44 @@
   and `partial_decommit_bytes=0`; full-slab reclamation returns per-run RSS to baseline in
   benchmark runs, but requires a cache flush or thread exit for cached blocks. Large mappings are unmapped on free, but shrinking a large realloc in place
   does not release tail pages.
-- Snapshot/verification APIs inspect allocator-owned metadata while holding class/registry/cache
-  locks. Current gauges can be momentarily approximate under concurrent mutation; snapshot and
-  verification do not safely validate arbitrary/unmapped pointers, and verification does not
-  detect memory corruption outside allocator metadata. Very large slab counts make snapshot/
-  verify O(total blocks) and they should be treated as diagnostic tools, not hot-path calls.
-- Per-thread caches use a spin lock and per-slab/free-list state uses one 64-byte-padded
-  atomic spinlock per size class; this adds cost relative to a lock-free TLS fast path, and
-  raw latency/throughput remains slower than optimized production allocators
-  (jemalloc/tcmalloc-minimal) on the host. Phase 17 removed shared per-op statistics atomics,
-  made `ensure_ready()`/class mapping fast and kept immutable headers untouched; single-thread
-  throughput improved from 14.57M to 27.08M logical ops/s and 8T scaling from 0.78x to 3.02x
-  (inv 1), with contention and repeatability results in `BENCHMARK_RESULTS.md`. Phase 18 adds
-  remote-free overflow batching (TLS-cache token hint; compared only, never dereferenced) and
-  64-byte-padded class spinlocks while preserving cap-16/ownership semantics and ABI v2.
-  Isolated producer/consumer probes measure up to ~3.6x faster under `perf stat`, and the
-  schema-v5 `remote_free_exchange` and `thread_churn` medians improved ~12–30% and ~37–44%
-  respectively across profiles A/B; standard single-thread throughput shows a small ~1.4%
-  token-maintenance cost, and raw production allocator comparisons still favor
-  jemalloc/tcmalloc-minimal. Phase 19 steady-state diagnostics (disposable instrumented
-  copy, not shipped) showed TLS-hit-dominated same-thread/multi-class/pressure workloads
-  are mainly cache-lock/bookkeeping-bound, while `class_cache_cycle` suffers same-thread
-  cache overflow and class-lock/slab-transition cost, and MPMC/remote-exchange/P-C
-  imbalance consumers have `pop_hit=0` allocation misses with heavy remote-overflow flush
-  and class contention. `thread_churn_sustained` includes large thread create/join flush
-  and slab reclamation work. Phase 19 accepted no allocator optimization: a
-  deferred-`munmap` candidate improved 8T remote-exchange in Profile A (9.85 -> 17.15 M
-  allocator calls/s) but regressed 8T thread churn (~20-26% in A/B) and did not improve the
-  standard summary, so `src/alloc/alloc.c` remains byte-identical to Phase 18. Per-thread
+- Phase 20 replaces per-thread cache spin locks with single-owner seqlock publication
+  (odd `seq` + release fence before owner pop/push mutation, release-store `seq+2` after).
+  Verification holds all class locks ascending then the registry lock (no cache locks),
+  sets every registered cache's `stop` flag, scans cache snapshots and slabs, and retries
+  the complete scan until every visited cache sequence is stable/even; stopped owners
+  return miss/overflow fallbacks to the class-lock path until verify clears the flag.
+  Snapshot remains lock-safe and momentarily approximate for live/cached gauges under
+  concurrent owner pop/push because it does not read cache slots or stop owners;
+  verification is the strict ownership/lifetime check. Neither snapshot nor verification
+  safely validates arbitrary/unmapped pointers, and verification does not detect memory
+  corruption outside allocator metadata. Very large slab counts make snapshot/verify
+  O(total blocks) and they should be treated as diagnostic tools, not hot-path calls.
+- Per-thread caches use a single-owner sequence-counter (seqlock) protocol with no per-op
+  cache spin lock; flush, remote-free overflow and thread-exit destructor take the relevant
+  class lock. Verify uses the stop/retry scan described above. Per-class locks are
+  64-byte-padded atomic spinlocks; class-lock contention sets a per-thread `miss_pace`
+  flag so only threads that observed contention execute a serializing atomic exchange at
+  an empty cache's TLS->global miss, while uncontended/single-thread paths pay nothing.
+  Small-block slabs keep 64 blocks per slab for payload <=4096 B (larger classes keep
+  8-block sizing; 64 KiB floor, 4 KiB alignment). Raw latency/throughput remains slower
+  than optimized production allocators (jemalloc/tcmalloc-minimal) on most raw steady
+  workloads. Historical context: Phase 17 removed shared per-op statistics atomics, made
+  `ensure_ready()`/class mapping fast and kept immutable headers untouched (single-thread
+  throughput 14.57M -> 27.08M logical ops/s, 8T scaling 0.78x -> 3.02x); Phase 18 added
+  remote-free overflow batching (TLS-cache token hint; compared only, never dereferenced)
+  and padded class spinlocks; Phase 19 diagnostic counters showed TLS-hit workloads were
+  cache-lock/bookkeeping-bound, `class_cache_cycle` suffered cache-overflow and
+  slab-transition churn, and MPMC/exchange/P-C consumers were allocation-miss/class-lock
+  dominated, while accepting no allocator optimization (a deferred-`munmap` candidate
+  regressed 8T thread churn ~20-26%). Phase 20 accepted the seqlock caches, verify
+  stop/retry, validation-only refactor, unconditional `outstanding` decrement, 64-block
+  slab sizing for <=4096 B classes and adaptive miss pacing; it improved the standard
+  summary +16.0-16.7% median, ordinary steady workloads +12.8-23.7%, `class_cache_cycle`
+  +25-644% depending on profile/thread count, and 1T/8T/16T cross-thread cells generally,
+  while some contended 2T/4T cells stayed near-neutral/mixed with high spread (up to
+  28.3% on some cells) and 16T `thread_churn_sustained` was -1.7% (2 reps). Larger-class
+  slab sizing costs ~0.27-0.32 MB more peak RSS in the 2048-block fragmentation case
+  (usable overhead ratio unchanged, full reclamation and zero retained bytes). Per-thread
   stats are folded on snapshot/stats/reset/thread exit and live gauges remain momentarily
   approximate under concurrent mutation. No claim of allocator superiority or game
   performance is made.
@@ -96,11 +119,18 @@
   Legacy `cross_thread_free` stayed below 1T at 8T for Velocity and most competitors because
   the 64-slot SPSC ring/yield handoff dominates; `hot_small_class`/`hot_small_classes` scale
   sublinearly due to shared size-class/cache ownership; several contention phases are short
-  and noisy. Phase 18 improves remote-free-heavy bulk exchange and thread churn, but does not
-  claim gains for ring-dominated workloads. Benchmark contention results include harness ring
-  atomics, barriers and `sched_yield` waits. Partial-slab `madvise` decommit remains
-  unimplemented (unsafe with embedded metadata, inline free-list links, page-straddling
-  blocks and readable TLS-cached headers); only fully idle slabs are `munmap`-reclaimed.
+  and noisy. Phase 18 improved remote-free-heavy bulk exchange and thread churn; Phase 20
+  improved ordinary/TLS-hit steady workloads and `class_cache_cycle` strongly, with mixed/
+  near-neutral high-spread 2T/4T MPMC/remote-exchange/P-C cells (e.g. MPMC 2T -3.6% A/-0.1%
+  B, 4T -4.8% A/+2.9% B; producers 2T -3.8% A/-6.8% B; consumers 8T -6.9% A/-1.1% B) and
+  16T thread churn -1.7%; focused/screening paired comparisons showed small
+  near-neutral-to-positive effects for MPMC 2T (+1.33% paired over 12x800 ms), consumers
+  8T (+1.86% paired over 10x400 ms), and producers/consumers 2T (+4.9%/+12.0% paired in a
+  5-rep screen). No final-matrix claim below observed spread is made. Benchmark contention
+  results include harness ring atomics, barriers and `sched_yield` waits. Partial-slab
+  `madvise` decommit remains unimplemented (unsafe with embedded metadata, inline free-list
+  links, page-straddling blocks and readable TLS-cached headers); only fully idle slabs are
+  `munmap`-reclaimed.
 - `velocity_alloc_usable_size()` returns requested bytes for over-aligned allocations (and
   reports raw backing in snapshot usable bytes); `realloc` preserves alignment when grown.
 - Double-free/invalid-free detection relies on header magic; it is not a substitute for
@@ -113,8 +143,9 @@
   workloads are time-bounded rather than per-operation-barriered and preallocate worker
   structures, but still include harness batching/barrier/queue costs disclosed by the
   controls; they are not allocator-only timings. Some steady workloads had spread up to
-  38.6% (Velocity `class_cache_cycle` in Profile B) and 16T spread up to 36.3%. Results are
-  not application performance claims or allocator superiority evidence.
+  44.8% (Velocity `class_cache_cycle` 8T in Profile B, Phase 20); 16T steady spread reached
+  20.7% (`pc_imbalance_consumers`) and 16T summary spread 35.2% with only 2 reps. Results
+  are not application performance claims or allocator superiority evidence.
 - `[memory_evaluation] velocity_memory` / `velocity memory-eval` is an isolated evaluation
   interface only; it does not select Velocity Memory for applications or replace the CLI
   process allocator.
@@ -131,15 +162,21 @@
   18 profile A/B results (schema v5) improve `remote_free_exchange` and `thread_churn` but
   profile B is still a non-isolated desktop and several contention workloads are harness/
   scheduler dominated. Phase 19 schema-6 steady results (Profile A 3 reps, Profile B 5 reps
-  reversed order, both non-isolated desktop conditions; 16T oversubscribed stress) show no
-  accepted allocator optimization: P19 vs P18 is an A/A control with differences within
-  spread, while Velocity still trails tcmalloc/jemalloc in raw steady rates on most
-  workloads (notably `class_cache_cycle`, remote exchange and thread churn) and retains its
-  clear RSS-return/reclamation advantage (165 slabs -> 0, 2,992 kB RSS after flush in
-  Profile A). mimalloc is unavailable on the host, `/proc/pressure/*` is absent, and
-  `perf record` sampling is blocked by `perf_event_paranoid=2` (`perf stat` works).
-  The 16-thread point is oversubscribed on this 4C/8T host and noisy. No
-  game/application performance claim is made.
+  reversed order, both non-isolated desktop conditions; 16T oversubscribed stress) accepted
+  no allocator optimization: P19 vs P18 was an A/A control within spread. Phase 20 schema-6
+  results (Profile A/B 5 reps each, identical static harness, 16T 2 reps) accepted
+  owner-seqlock TLS caches, verify stop/retry, adaptive miss pacing and <=4096 B slab burst
+  sizing: standard summary +16.0-16.7% median, ordinary steady +12.8-23.7% (paired 5/5 per
+  cell), `class_cache_cycle` +25-644% across profiles/threads, 1T/8T/16T cross-thread cells
+  generally improved, while contentious 2T/4T cells were near-neutral/mixed with high spread
+  and 16T thread churn was -1.7%. Velocity still trails tcmalloc/jemalloc in raw steady
+  rates on most workloads, but retains its full idle-slab RSS-return/reclamation advantage
+  (0 slabs/bytes/cached/retained after flush; 2,988 kB RSS after flush in Profile A) at the
+  cost of ~0.27-0.32 MB extra peak RSS/slab bytes for 1024-4096 B classes in the
+  2048-block workload. mimalloc is unavailable on the host, `/proc/pressure/*` is absent,
+  and `perf record` sampling is blocked by `perf_event_paranoid=2` (`perf stat` works).
+  The 16-thread point is oversubscribed on this 4C/8T host, has only 2 reps and noisy
+  single-run summary tails. No game/application performance claim is made.
 - Allocator TSan coverage is limited to `alloc_unit`, `alloc_bench_smoke`,
   `alloc_bench_glibc_smoke` and `alloc_bench_steady_smoke` under the
   `VELOCITY_ENABLE_TSAN=ON` Clang build (and the CI `allocator-tsan` job); other tests are

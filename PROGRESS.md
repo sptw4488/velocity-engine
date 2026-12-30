@@ -578,3 +578,122 @@ DISTRIBUTION READY for validated x86_64 Linux environment.
   workloads (and thread-exit flush/reclamation cost) only after a full correctness/lifetime
   design; keep ABI v2 and Phase 17/18 semantics; continue repeated non-isolated profile
   comparisons with honest variance reporting.
+
+## Session 16 — Phase 20: Velocity Memory Allocator Deep Optimization
+- Starting state: `main` at `be3bfc7687b2e1a3ab6742a2c6d46865da0a7cc8` (Phase 19), clean
+  tree, ABI v2. Repo path `/home/yuta/İndirilenler/velocity-engine`. Backups:
+  `/tmp/opencode/p20/orig/alloc.c` (P19 sha256 `31f43072...`) and original tests.
+- Accepted allocator changes in `src/alloc/alloc.c` (`sha256 f43c9580...`):
+  - Owner-seqlock TLS caches: removed per-op cache spin lock; owner pop/push stores odd
+    `seq` + release fence, mutates entries/count/header, release-stores even `seq+2`.
+    Flush, remote-overflow batching and thread-exit destructor still take the class lock.
+  - Verify stop/retry: verify holds all class locks ascending then registry, sets every
+    registered cache `stop=1`, scans caches+slabs and retries the full scan until every
+    visited cache sequence is stable/even; stopped owners fall back to class-lock path;
+    lock order class locks ascending -> registry with no cache locks.
+  - Contention-adaptive miss pacing: class-lock contention sets calling thread's TLS
+    `miss_pace`; only such threads perform an atomic exchange on an empty-cache TLS->global
+    miss. Uncontended/single-thread paths do not execute it (always-on fence cost ~17% at
+    1T `class_cache_cycle` and was rejected).
+  - Validation-only refactor (`VEL_MAGIC_ACTIVE` once + shared `release_active_block`),
+    delayed cache count publication in flush/remote-overflow, unconditional
+    `slab->outstanding--` in global push, slab burst sizing
+    `target_blocks = payload <= 4096 ? 64 : 8` (64 KiB floor, 4 KiB alignment; >4096 B
+    classes keep 8-block sizing).
+- Tests (`tests/test_alloc.c`, existing assertions unchanged; final `invalid_frees == 1`
+  preserved): `test_phase20_verify_stop_and_cache_paths` races repeated verify/snapshot
+  against remote-free overflow with/without periodic flush, then against hot TLS
+  pop/push/overflow/flush and TLS-destructor threads, checking content and zero residual
+  state; `test_phase20_slab_burst_reclamation` allocates 64 blocks at 1024/2048/4096 B,
+  asserts exactly 3 current slabs, frees, asserts flush returns 48 and zero
+  live/cached/slabs/mapped with verify OK. Both run in `alloc_unit`.
+- Rejected candidates (disposable copies under `/tmp/opencode/p20`, not shipped): batch TLS
+  refill (failed `tests/test_alloc.c:556/557`, `1449/1450/1451`), ticket/MCS/pthread mutex
+  class locks, TTAS/spin/yield and layout-shift variants, deferred-reclamation and
+  same-thread batch flush, owner-aware remote-free-into-cache, lock-removal-only
+  (paired MPMC -11.5%), validation-only alone, pop-miss pause variants, always-on pop-miss
+  barrier/fence.
+- Final static matrix (schema-6 harness `src/alloc/allocator_bench.c`; identical GCC 16.2.1
+  flags `-O3 -DNDEBUG -std=c11 -D_GNU_SOURCE -Iinclude -Wall -Wextra -Wpedantic -Werror`;
+  `bench_p20_cand` sha256 `d36552ab...` for `velocity_p20`, `bench_p20_base` sha256
+  `2ee1c567...` for `velocity_p19` and competitor paths; all 72 invocations rc=0, valid
+  schema-6 JSON, zero stderr, `summary.verify_ok`/`steady_state.verify_ok=true`, Velocity
+  post-steady snapshot zero live/cached/slabs/mapped; mimalloc probe rc=2 missing):
+  - Profile A (real desktop, apps active, 5 reps x 6 allocators = 30 invocations,
+    18:22:42–18:35:31 +0300, order velocity_p20/velocity_p19/glibc/jemalloc/tcmalloc/
+    tcmalloc-minimal; `--operations 300000 --frag-blocks 4096 --runs 3 --threads 1,2,4,8
+    --steady-ms 500 --steady-warmup-ms 100 --control-ms 100 --steady-threads 1,2,4,8
+    --steady-workloads all --json`): load1 median 3.215 (0.77–4.91), freq median
+    1,217.6 MHz (650–2,001), TCPU 59.55 C, pkg 58 C, MemAvailable 10,531,500 kB, CPU util
+    44.95%, governor powersave/no_turbo=0, PSI absent.
+  - Profile B (same options, lower-background reversed-order reference, NOT isolated;
+    5 reps x 6 = 30 invocations, 18:35:31–18:48:20; order tcmalloc-minimal/tcmalloc/
+    jemalloc/glibc/velocity_p19/velocity_p20): load1 median 3.115, freq 1,084.1 MHz, TCPU
+    59.05 C, MemAvailable 10,520,266 kB, CPU util 44.745%.
+  - 16T oversubscribed (2 reps x 6 = 12 invocations, 18:48:21–18:49:09; `--operations 1000
+    --frag-blocks 64 --runs 1 --threads 1 --steady-ms 300 --steady-warmup-ms 60
+    --control-ms 50 --steady-threads 16 --steady-workloads all --json`): load1 median 6.05,
+    freq 1,109.45 MHz, TCPU 60.05 C, MemAvailable 10,554,106 kB, CPU util 90.805%; not a
+    scaling claim.
+- Results (medians; full tables/competitors in `BENCHMARK_RESULTS.md`):
+  - Standard summary (300k ops, 4096 frag blocks): A P20 37.55 vs P19 32.38 M logical
+    ops/s (+16.0% median, +16.6% paired, 5/5 reps higher; throughput spread 5.9% vs 1.7%);
+    B 37.63 vs 32.25 (+16.7%/+16.5%, 4/5 higher; B rep 2 outlier 28.72 vs 32.10 disclosed).
+    A latency P50/95/99: malloc 48/58/80 vs 48/59/87 ns, free 44/49/75 vs 54/61/81,
+    realloc 40/245/428 vs 39/310/518; B malloc 48/58/80 vs 48/59/88, free 44/49/75 vs
+    54/61/80, realloc 40/250/426 vs 39/314/506. RSS at peak A 13,364 vs 13,412 kB (VmHWM
+    13,564 both), usable overhead 1.0825 both, 74 vs 165 peak slabs, 10,764,288 vs
+    10,813,440 slab bytes, 256 cached at peak -> 0, 0 slabs/bytes/retained after flush,
+    reclamation ratio 1.000, RSS after free 2,988 vs 2,992 kB.
+  - Ordinary steady workloads improved in every A/B profile and thread count by +12.8% to
+    +23.7% (paired 5/5 positive per cell): same_thread_mixed A 51.98/97.58/185.03/223.90 M
+    vs P19 45.09/83.43/161.08/198.46; multi_class_mix 56.72/98.29/182.63/240.00 vs
+    49.37/87.04/159.30/202.01; sustained_pressure 65.63/126.24/241.72/278.38 vs
+    54.77/102.03/201.16/228.55.
+  - `class_cache_cycle`: A 53.58/40.87/31.57/30.88 M vs P19 7.20/14.97/17.15/22.03
+    (+644/+173/+84/+40% median; paired +644/+173/+91/+58%; 5/5 positive each); B
+    53.38/38.52/31.72/24.49 vs 7.20/14.82/15.68/19.57 (+641/+160/+102/+25%; 8T B spread
+    44.8%, A 25.0%); still trails tcmalloc/tcmalloc-minimal (117–296 M) at all counts and
+    glibc/jemalloc at 2–8T.
+  - Cross-thread at 1T: MPMC +19.1% both; exchange +31.8/+31.0%; producers +20.6/+18.7%;
+    consumers +20.2/+17.1%; churn +2.1/-0.0% median (paired +4.5/+1.7%; focused 10x400 ms
+    paired +2.70%). 8T: A exchange +15.4%, producers +13.0%, MPMC +0.6%, consumers -6.9%;
+    B MPMC +2.6%, exchange +3.3%, producers +5.8%, consumers -1.1%; churn -0.9/+1.6%.
+    Mixed/high-spread 2T/4T cells: MPMC 2T -3.6/-0.1%, 4T -4.8/+2.9% (paired -0.8/-2.3%,
+    +3.5/+3.2%); exchange 2T +12.8/-4.1%, 4T +0.9/-1.0%; producers 2T -3.8/-6.8% (paired
+    -0.5/-4.8%, 2/5 and 1/5 positive); consumers 2T +1.4/-1.1%, 4T -1.2/+0.2%. Focused
+    comparison evidence: MPMC 2T 12x800 ms median +0.16%/paired +1.33%; consumers 8T
+    10x400 ms median +0.16%/paired +1.86%; screening 5-rep paired producers 1/2/4/8T
+    +20.1/+4.9/+9.6/+4.2%, consumers +19.4/+12.0/+11.3/0.0%. No final-matrix claim below
+    spread.
+  - 16T oversubscribed steady: ordinary +20.1/+14.7/+24.9%, class_cache_cycle +34.1%,
+    MPMC/exchange/producers/consumers +7.1/+7.6/+7.3/+10.0% (consumers P20 spread 20.7%),
+    thread churn -1.7% (4.50 vs 4.58 M; spread 1.2% vs 0.1%). 16T summary (1000 ops, 1 run)
+    P20 12.12 vs 6.59 M logical ops/s, RSS at peak 4,514 vs 3,760 kB, slab bytes 2,297,856
+    vs 1,507,328 (23 slabs both), malloc P95 277 vs 31,364 ns but P99 66,756 vs 38,263 ns
+    and realloc P99 5,024 vs 2,986 ns (noisy/single-run; disclosed, not acceptance).
+  - 2048-block memory run (3 reps, 20,000 ops, static): throughput 29.83 -> 35.44 M
+    logical ops/s (+18.8%), usable overhead 1.083477 unchanged, peak slabs 92 -> 47,
+    slab bytes 6,029,312 -> 6,307,840 (+4.6%), RSS at peak 8,264 -> 8,536 kB (+272 kB/
+    +3.3%; VmHWM final 7,968 -> 8,288 kB/+4.0%), 0 slabs/bytes/cached/retained after free.
+    Tradeoff applies only to 1024–4096 B classes (smaller classes already at 64 KiB floor).
+- Verification on final tree (logs `/tmp/opencode/p20/verify/`; exact source sha256
+  `f43c95802a6861f073e87955bed2e32eefe27f1115db12b38b73f21e228861b9`):
+  - GCC Release `-Werror` 37/37; GCC strict Release `-Werror` 37/37; Clang 23.1.7 Release
+    `-Werror` 37/37; ASan/UBSan 37/37; scoped LSan 34/34; Clang TSan
+    `alloc_unit|alloc_bench_smoke|alloc_bench_glibc_smoke|alloc_bench_steady_smoke` 4/4;
+    opt-in shim 38/38.
+  - `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh` rc=0; repeated strict
+    steady smoke 0/100 failures; ASan/TSan steady JSON schema 6, 27 workloads, 12 controls,
+    verify true, snapshot zero, zero stderr; `git diff --check` rc=0.
+- Remaining limitations: contended 2T/4T cells near-neutral/mixed with high spread (up to
+  28.3% for A MPMC 4T); overall steady spread reached 44.8% for B `class_cache_cycle` 8T;
+  16T is 2-rep oversubscribed and shows churn -1.7%, higher RSS/slab bytes and noisy
+  P99; larger-class slab sizing adds ~0.27–0.32 MB peak RSS in the 2048-block case while
+  reducing map/reclaim churn; both profiles are non-isolated desktops (B is not isolated);
+  no partial-slab `madvise`; `perf record` blocked by `perf_event_paranoid=2`; PSI absent;
+  mimalloc unavailable; no game/FPS/universal-superiority claim. Recommended Phase 21:
+  separate slab metadata from block payloads to safely evaluate partial-slab decommit and
+  reduce thread-exit flush/reclamation cost; target 2T/4T remote-free contention only with
+  ownership/lifetime-preserving designs; keep A/B/16T profiling honest about desktop noise
+  and harness controls.

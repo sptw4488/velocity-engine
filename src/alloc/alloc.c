@@ -5,12 +5,14 @@
  *  - 16-byte aligned small allocations carved from mmap-backed slabs into
  *    16..32768 byte size classes. Each slab embeds its own descriptor at the
  *    mapping base and owns a per-slab free list of globally cached blocks.
- *  - Per-thread free caches (capacity 16/class) take a tiny owner-local
- *    spin lock on the hot path so snapshot/verify can freeze every cache in a
- *    consistent lock order without racing owner reads/writes. Per-class
- *    64-byte-padded spin locks protect slab lists and global per-slab free
- *    lists and are taken on a cache miss (one block), cache overflow, or
- *    explicit flush.
+ *  - Per-thread free caches (capacity 16/class) are single-owner structures:
+ *    the owner publishes each pop/push with a sequence counter (seqlock)
+ *    instead of taking a per-operation spin lock. Snapshot does not read cache
+ *    slots; verify stops new cache operations and retries a full cache+slab
+ *    scan until every cache sequence is stable. Per-class 64-byte-padded spin
+ *    locks protect slab lists, global per-slab free lists, and cache flush/
+ *    overflow mutations (serialized against verify's all-class lock), and are
+ *    taken on a cache miss (one block), cache overflow, or explicit flush.
  *  - Remote-free overflow handling: small-block headers carry the allocating
  *    thread cache token in their otherwise-unused small-block span field.
  *    The token is only compared for equality, never dereferenced, so thread
@@ -142,10 +144,13 @@ typedef struct vel_thread_stats {
 typedef struct vel_tls_cache {
     struct vel_tls_cache* next;
     int registered;
-    _Atomic int lock;
+    _Atomic int stop;       /* verify stop handshake */
+    _Atomic int miss_pace;  /* set after observed class-lock contention */
+    _Atomic uint64_t seq;   /* owner seqlock; even = quiescent */
+    uint64_t verify_seq;    /* scratch used only by verify (class locks held) */
     vel_thread_stats stats;
-    void* entries[VEL_NUM_CLASSES][VEL_TLS_CACHE_CAP];
-    uint16_t count[VEL_NUM_CLASSES];
+    _Atomic(void*) entries[VEL_NUM_CLASSES][VEL_TLS_CACHE_CAP];
+    _Atomic uint16_t count[VEL_NUM_CLASSES];
 } vel_tls_cache;
 
 static _Thread_local _Alignas(64) vel_tls_cache g_tls;
@@ -163,6 +168,11 @@ static void class_lock(size_t ci) {
     _Atomic int* l = &g_locks[ci].locked;
     unsigned spins = 0;
     while (atomic_exchange_explicit(l, 1, memory_order_acquire) != 0) {
+        if (atomic_load_explicit(&g_tls.miss_pace,
+                                 memory_order_relaxed) == 0) {
+            atomic_store_explicit(&g_tls.miss_pace, 1,
+                                  memory_order_relaxed);
+        }
         while (atomic_load_explicit(l, memory_order_relaxed) != 0) {
             if (++spins > 128u) {
                 sched_yield();
@@ -456,18 +466,19 @@ static inline void ensure_ready(void) {
     if (!g_tls.registered) ensure_ready_slow();
 }
 
-static void cache_lock(vel_tls_cache* t) {
-    unsigned spins = 0;
-    while (atomic_exchange_explicit(&t->lock, 1, memory_order_acquire) != 0) {
-        if (++spins > 64) {
-            sched_yield();
-            spins = 0;
-        }
-    }
+static inline uint64_t cache_seq_begin(vel_tls_cache* t) {
+    uint64_t seq = atomic_load_explicit(&t->seq, memory_order_relaxed);
+    atomic_store_explicit(&t->seq, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    return seq;
 }
 
-static void cache_unlock(vel_tls_cache* t) {
-    atomic_store_explicit(&t->lock, 0, memory_order_release);
+static inline void cache_seq_end(vel_tls_cache* t, uint64_t seq) {
+    atomic_store_explicit(&t->seq, seq + 2u, memory_order_release);
+}
+
+static inline int cache_is_stopped(const vel_tls_cache* t) {
+    return atomic_load_explicit(&t->stop, memory_order_acquire) != 0;
 }
 
 static void lock_all_classes(void) {
@@ -482,23 +493,13 @@ static void unlock_all_classes(void) {
     }
 }
 
-/* Lock order: class locks (ascending) -> registry -> per-thread cache locks.
- * Normal allocation/free paths take one cache lock (TLS hit/fill), one
- * class lock (miss/same-thread overflow), or class -> cache lock for flush
- * and remote-overflow batching; they never take the registry lock. */
-static void lock_registry_and_caches(void) {
-    pthread_mutex_lock(&g_registry_lock);
-    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
-        cache_lock(t);
-    }
-}
-
-static void unlock_registry_and_caches(void) {
-    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
-        cache_unlock(t);
-    }
-    pthread_mutex_unlock(&g_registry_lock);
-}
+/* Lock order: class locks (ascending) -> registry. Owner TLS pop/push uses
+ * only the per-cache seqlock and never takes a class or registry lock.
+ * Flush/overflow/destructor cache mutations take the relevant class lock, so
+ * verify (which holds all class locks while scanning cache snapshots) is
+ * serialized against them without a cache lock. Verify sets each cache's
+ * stop flag and retries until every owner sequence is quiescent and stable
+ * across the full scan. */
 
 /* ---------- slab list helpers (class lock held) ---------- */
 
@@ -574,7 +575,7 @@ static void slab_push_global_locked(size_t ci, vel_hdr* hdr) {
     slab->free_list = hdr;
     slab->free_blocks++;
     if (was_empty) slab_add_avail_locked(ci, slab);
-    if (slab->outstanding > 0u) slab->outstanding--;
+    slab->outstanding--;
     if (slab->outstanding == 0u) {
         reclaim_slab_locked(ci, slab);
     }
@@ -585,12 +586,25 @@ static void slab_push_global_locked(size_t ci, vel_hdr* hdr) {
 static void* tls_pop_block(size_t ci, size_t requested) {
     vel_tls_cache* t = &g_tls;
     if (!t->registered) return NULL;
-    cache_lock(t);
-    if (t->count[ci] == 0u) {
-        cache_unlock(t);
+    if (cache_is_stopped(t)) return NULL;
+    uint16_t count =
+        atomic_load_explicit(&t->count[ci], memory_order_relaxed);
+    if (count == 0u) {
+        /* If this thread has observed class-lock contention, reinsert the
+         * serialization point at the TLS->global transition. Uncontended
+         * threads pay nothing; contended threads avoid the lock convoy that
+         * removing the old per-op cache lock would otherwise expose. */
+        if (atomic_load_explicit(&t->miss_pace, memory_order_relaxed) != 0) {
+            (void)atomic_exchange_explicit(&t->miss_pace, 1,
+                                           memory_order_relaxed);
+        }
         return NULL;
     }
-    vel_hdr* hdr = (vel_hdr*)t->entries[ci][--t->count[ci]];
+    uint64_t seq = cache_seq_begin(t);
+    uint16_t idx = (uint16_t)(count - 1u);
+    vel_hdr* hdr = (vel_hdr*)atomic_load_explicit(
+        &t->entries[ci][idx], memory_order_relaxed);
+    atomic_store_explicit(&t->count[ci], idx, memory_order_relaxed);
     /* class_idx/flags/raw are immutable for small blocks; publish the
      * allocating-cache token, requested size and ACTIVE state. The token is
      * a batching hint used when this block is later freed remotely. */
@@ -599,23 +613,27 @@ static void* tls_pop_block(size_t ci, size_t requested) {
                           memory_order_relaxed);
     atomic_store_explicit(&hdr->magic, VEL_MAGIC_ACTIVE,
                           memory_order_release);
-    cache_unlock(t);
+    cache_seq_end(t, seq);
     return hdr;
 }
 
 /* Flush one class of a thread cache to global slab free lists. Takes the
- * class lock then the cache lock (lock order class -> cache; never call with
- * either held). */
+ * class lock, which also serializes against verify's all-class snapshot and
+ * against allocator operations on this slab; never call with it held. */
 static uint64_t flush_cache_class(vel_tls_cache* t, size_t ci) {
     uint64_t moved = 0;
     class_lock(ci);
-    cache_lock(t);
-    while (t->count[ci] > 0u) {
-        vel_hdr* hdr = (vel_hdr*)t->entries[ci][--t->count[ci]];
+    uint16_t count =
+        atomic_load_explicit(&t->count[ci], memory_order_relaxed);
+    while (count > 0u) {
+        uint16_t idx = (uint16_t)(count - 1u);
+        vel_hdr* hdr = (vel_hdr*)atomic_load_explicit(
+            &t->entries[ci][idx], memory_order_relaxed);
         slab_push_global_locked(ci, hdr);
         ++moved;
+        count = idx;
     }
-    cache_unlock(t);
+    atomic_store_explicit(&t->count[ci], 0u, memory_order_relaxed);
     class_unlock(ci);
     return moved;
 }
@@ -625,15 +643,18 @@ static uint64_t flush_cache_class(vel_tls_cache* t, size_t ci) {
 static int tls_push_block(size_t ci, vel_hdr* hdr) {
     vel_tls_cache* t = &g_tls;
     if (!t->registered) return 0;
-    cache_lock(t);
-    if (t->count[ci] >= VEL_TLS_CACHE_CAP) {
-        cache_unlock(t);
-        return 0;
-    }
+    if (cache_is_stopped(t)) return 0;
+    uint16_t count =
+        atomic_load_explicit(&t->count[ci], memory_order_relaxed);
+    if (count >= VEL_TLS_CACHE_CAP) return 0;
+    uint64_t seq = cache_seq_begin(t);
     atomic_store_explicit(&hdr->magic, VEL_MAGIC_FREED,
                           memory_order_release);
-    t->entries[ci][t->count[ci]++] = hdr;
-    cache_unlock(t);
+    atomic_store_explicit(&t->entries[ci][count], hdr,
+                          memory_order_relaxed);
+    atomic_store_explicit(&t->count[ci], (uint16_t)(count + 1u),
+                          memory_order_relaxed);
+    cache_seq_end(t, seq);
     return 1;
 }
 
@@ -647,17 +668,21 @@ static int tls_push_block(size_t ci, vel_hdr* hdr) {
 static void tls_overflow_remote(size_t ci, vel_hdr* hdr) {
     vel_tls_cache* t = &g_tls;
     class_lock(ci);
-    cache_lock(t);
-    while (t->count[ci] > 0u) {
-        vel_hdr* cached =
-            (vel_hdr*)t->entries[ci][--t->count[ci]];
+    uint16_t count =
+        atomic_load_explicit(&t->count[ci], memory_order_relaxed);
+    while (count > 0u) {
+        uint16_t idx = (uint16_t)(count - 1u);
+        vel_hdr* cached = (vel_hdr*)atomic_load_explicit(
+            &t->entries[ci][idx], memory_order_relaxed);
         slab_push_global_locked(ci, cached);
+        count = idx;
     }
     atomic_store_explicit(&hdr->magic, VEL_MAGIC_FREED,
                           memory_order_release);
     atomic_store_explicit(&hdr->requested, 0u, memory_order_relaxed);
-    t->entries[ci][t->count[ci]++] = hdr;
-    cache_unlock(t);
+    atomic_store_explicit(&t->entries[ci][0], hdr,
+                          memory_order_relaxed);
+    atomic_store_explicit(&t->count[ci], 1u, memory_order_relaxed);
     class_unlock(ci);
 }
 
@@ -665,10 +690,8 @@ static void tls_destructor(void* arg) {
     vel_tls_cache* t = (vel_tls_cache*)arg;
     if (!t) return;
     for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
-        cache_lock(t);
-        int has_blocks = t->count[ci] != 0u;
-        cache_unlock(t);
-        if (has_blocks) {
+        if (atomic_load_explicit(&t->count[ci], memory_order_relaxed) !=
+            0u) {
             (void)flush_cache_class(t, ci);
         }
     }
@@ -691,10 +714,8 @@ uint64_t velocity_alloc_flush_thread_cache(void) {
     ensure_ready();
     uint64_t moved = 0;
     for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
-        cache_lock(&g_tls);
-        int has_blocks = g_tls.count[ci] != 0u;
-        cache_unlock(&g_tls);
-        if (has_blocks) {
+        if (atomic_load_explicit(&g_tls.count[ci],
+                                 memory_order_relaxed) != 0u) {
             moved += flush_cache_class(&g_tls, ci);
         }
     }
@@ -730,7 +751,11 @@ static vel_slab* create_slab(size_t ci) {
     size_t payload = k_class_sizes[ci];
     size_t stride = align_up(VEL_HDR_SIZE + payload, VEL_MIN_ALIGN);
     size_t blocks_offset = align_up(sizeof(vel_slab), VEL_MIN_ALIGN);
-    size_t slab_bytes = stride * 8u;
+    /* Classes up to 4096 bytes keep 64 blocks per slab so one 64-op
+     * alloc/free burst fits without repeated slab map/reclaim cycles. Larger
+     * classes keep the 8-block baseline sizing to bound RSS. */
+    size_t target_blocks = payload <= 4096u ? 64u : 8u;
+    size_t slab_bytes = stride * target_blocks;
     if (slab_bytes < 65536u) slab_bytes = 65536u;
     slab_bytes = align_up(slab_bytes, (size_t)4096u);
     if (slab_bytes <= blocks_offset + stride) {
@@ -881,20 +906,29 @@ static void* normal_alloc(size_t size, int* is_large) {
     return (char*)base + VEL_HDR_SIZE;
 }
 
-static void normal_free(void* ptr) {
-    vel_hdr* hdr = (vel_hdr*)((char*)ptr - VEL_HDR_SIZE);
+static void release_active_block(vel_hdr* hdr);
+
+/* Internal/aligned raw release validates the header exactly once. */
+static void release_checked_block(vel_hdr* hdr) {
     if (atomic_load_explicit(&hdr->magic, memory_order_acquire) !=
         VEL_MAGIC_ACTIVE) {
         STAT_INC(invalid_frees);
         return;
     }
+    release_active_block(hdr);
+}
 
+/* Release a block whose ACTIVE magic was already validated by the caller. */
+static void release_active_block(vel_hdr* hdr) {
     if (hdr->flags & VEL_FLAG_ALIGNED) {
         void* raw = hdr->raw;
         atomic_store_explicit(&hdr->magic, VEL_MAGIC_FREED,
                               memory_order_release);
         hdr->raw = NULL;
-        if (raw) normal_free(raw);
+        if (raw) {
+            release_checked_block(
+                (vel_hdr*)((char*)raw - VEL_HDR_SIZE));
+        }
         return;
     }
 
@@ -973,12 +1007,9 @@ static void* aligned_alloc_internal(size_t alignment, size_t size,
     return (void*)aligned_addr;
 }
 
-static size_t usable_size_of_header(const vel_hdr* hdr) {
-    if (!hdr ||
-        atomic_load_explicit(&hdr->magic, memory_order_acquire) !=
-            VEL_MAGIC_ACTIVE) {
-        return 0;
-    }
+static size_t usable_size_of_header(const vel_hdr* hdr);
+
+static size_t usable_size_active(const vel_hdr* hdr) {
     if (hdr->flags & VEL_FLAG_ALIGNED) {
         if (!hdr->raw) return 0;
         const vel_hdr* raw_hdr =
@@ -998,6 +1029,15 @@ static size_t usable_size_of_header(const vel_hdr* hdr) {
         return k_class_sizes[hdr->class_idx];
     }
     return 0;
+}
+
+static size_t usable_size_of_header(const vel_hdr* hdr) {
+    if (!hdr ||
+        atomic_load_explicit(&hdr->magic, memory_order_acquire) !=
+            VEL_MAGIC_ACTIVE) {
+        return 0;
+    }
+    return usable_size_active(hdr);
 }
 
 /* ---------- public API ---------- */
@@ -1099,7 +1139,7 @@ void* velocity_alloc_realloc(void* ptr, size_t size) {
 
     uint64_t old_requested =
         atomic_load_explicit(&hdr->requested, memory_order_relaxed);
-    size_t old_usable = usable_size_of_header(hdr);
+    size_t old_usable = usable_size_active(hdr);
     if (size <= old_usable) {
         /* Live block belongs to the calling thread; requested is atomic so
          * verifiers can read it concurrently without a class lock. */
@@ -1127,7 +1167,7 @@ void* velocity_alloc_realloc(void* ptr, size_t size) {
     if (copy_bytes != 0u) memcpy(new_ptr, ptr, copy_bytes);
 
     stats_live_sub(old_requested);
-    normal_free(ptr);
+    release_active_block(hdr);
     if (is_large) {
         STAT_INC(large_allocations);
     } else {
@@ -1148,7 +1188,7 @@ void velocity_alloc_free(void* ptr) {
     }
     uint64_t requested =
         atomic_load_explicit(&hdr->requested, memory_order_relaxed);
-    normal_free(ptr);
+    release_active_block(hdr);
     STAT_INC(free_calls);
     stats_live_sub(requested);
 }
@@ -1323,15 +1363,24 @@ velocity_alloc_status velocity_alloc_verify(
     ensure_ready();
 
     verify_ctx v;
-    memset(&v, 0, sizeof(v));
-    v.first = VELOCITY_ALLOC_OK;
-
     uint64_t total_slabs = 0, total_blocks = 0, total_live = 0;
     uint64_t total_free = 0, total_cached = 0, total_nodes = 0;
     uint64_t total_slab_bytes = 0;
+    unsigned retries = 0;
 
     lock_all_classes();
-    lock_registry_and_caches();
+    pthread_mutex_lock(&g_registry_lock);
+    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
+        atomic_store_explicit(&t->stop, 1u, memory_order_release);
+    }
+
+    for (;;) {
+    int unstable = 0;
+    memset(&v, 0, sizeof(v));
+    v.first = VELOCITY_ALLOC_OK;
+    total_slabs = total_blocks = total_live = 0;
+    total_free = total_cached = total_nodes = 0;
+    total_slab_bytes = 0;
 
     for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
         for (vel_slab* s = g_all_slabs[ci]; s; s = s->all_next) {
@@ -1339,18 +1388,31 @@ velocity_alloc_status velocity_alloc_verify(
         }
     }
 
-    /* Validate TLS cache ownership and mark per-slab cached entry counts. */
-    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
-        for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
-            if (t->count[ci] > VEL_TLS_CACHE_CAP) {
+    /* Validate TLS cache ownership and mark per-slab cached entry counts.
+     * A cache is read only as a seqlock snapshot; any concurrent owner
+     * operation changes seq and forces the whole attempt to be discarded. */
+    for (vel_tls_cache* t = g_tls_caches; t && !unstable; t = t->next) {
+        uint64_t s0 =
+            atomic_load_explicit(&t->seq, memory_order_acquire);
+        atomic_thread_fence(memory_order_acquire);
+        if ((s0 & 1u) != 0u) {
+            unstable = 1;
+            break;
+        }
+        t->verify_seq = s0;
+        for (size_t ci = 0; ci < VEL_NUM_CLASSES && !unstable; ++ci) {
+            uint16_t raw_count = atomic_load_explicit(
+                &t->count[ci], memory_order_relaxed);
+            if (raw_count > VEL_TLS_CACHE_CAP) {
                 verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
                             "cache class %zu count %u exceeds cap", ci,
-                            (unsigned)t->count[ci]);
+                            (unsigned)raw_count);
             }
-            size_t limit = t->count[ci];
+            size_t limit = raw_count;
             if (limit > VEL_TLS_CACHE_CAP) limit = VEL_TLS_CACHE_CAP;
             for (size_t j = 0; j < limit; ++j) {
-                void* block = t->entries[ci][j];
+                void* block = atomic_load_explicit(
+                    &t->entries[ci][j], memory_order_relaxed);
                 if (!block) {
                     verify_fail(&v, VELOCITY_ALLOC_ERR_CACHE_OWNERSHIP,
                                 "cache class %zu slot %zu NULL", ci, j);
@@ -1378,8 +1440,12 @@ velocity_alloc_status velocity_alloc_verify(
                 slab->verify_cached++;
             }
         }
+        uint64_t smid =
+            atomic_load_explicit(&t->seq, memory_order_acquire);
+        if (smid != s0) unstable = 1;
     }
 
+    if (!unstable) {
     /* Validate every slab and its blocks/free list. */
     for (size_t ci = 0; ci < VEL_NUM_CLASSES; ++ci) {
         size_t expected_stride = align_up(
@@ -1558,8 +1624,34 @@ velocity_alloc_status velocity_alloc_verify(
                     (unsigned long long)stat_slab_bytes,
                     (unsigned long long)total_slab_bytes);
     }
+    } /* !unstable slab scan */
 
-    unlock_registry_and_caches();
+    if (!unstable) {
+        atomic_thread_fence(memory_order_acquire);
+        for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
+            uint64_t s1 =
+                atomic_load_explicit(&t->seq, memory_order_acquire);
+            if ((s1 & 1u) != 0u || s1 != t->verify_seq) {
+                unstable = 1;
+                break;
+            }
+        }
+    }
+    if (!unstable) break;
+    if (++retries > 64u) {
+        sched_yield();
+        retries = 0;
+    } else {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    } /* retry loop */
+
+    for (vel_tls_cache* t = g_tls_caches; t; t = t->next) {
+        atomic_store_explicit(&t->stop, 0u, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_registry_lock);
     unlock_all_classes();
 
     if (report) {

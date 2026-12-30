@@ -22,6 +22,7 @@
 | 17 | Velocity Memory Performance: profile-driven TLS/stats/contention optimization (per-thread stats, O(1) class mapping, padded class locks, atomic headers), partial-slab `madvise` safety evaluation, extended allocator/flush/TLS-churn tests, schema v4 contention/scaling-efficiency benchmark, allocator TSan + shim CI jobs, docs | Done |
 | 18 | Velocity Memory Cross-Thread Performance: remote-free overflow batching with safe TLS-cache token hint, 64-byte-padded class spinlock, retained Phase 17 semantics/ABI, A-alloc/B-free/MPMC/churn/reclamation tests, schema v5 contention workloads, profile A/B repeated benchmark matrix, docs | Done |
 | 19 | Velocity Memory Steady-State Validation: schema v6 additive steady workloads + harness-only controls, reliable warm-up/sustained measurements, allocation-miss/multi-class/P-C/churn attribution, rejected deferred-`munmap` candidate, Phase 19 multi-class test + steady smoke/CI, final profile A/B + 16T matrix, docs | Done |
+| 20 | Velocity Memory Allocator Deep Optimization: owner-seqlock TLS cache publication with verify stop/retry, contention-adaptive miss pacing, validation-only refactor, burst-friendly slab sizing for ≤4096 B payload classes, Phase 20 race/burst tests, full A/B/16T matrix + docs | Done |
 
 ## Remaining / pending hardware validation (explicitly not claimed)
 - AMD GPU telemetry (amdgpu) on real hardware.

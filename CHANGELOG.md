@@ -2,11 +2,12 @@
 
 All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
 
-## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation, Phase 17 performance + Phase 18 cross-thread performance + Phase 19 steady-state validation
+## [Unreleased] - CI reliability, Velocity Memory prototype, Phase 15 hardening, Phase 16 isolated evaluation, Phase 17 performance + Phase 18 cross-thread performance + Phase 19 steady-state validation + Phase 20 deep allocator optimization
 ### Added
 - Standalone Velocity Memory allocator prototype (`libvelocityalloc.so`,
-  `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), locked per-thread free
-  caches with explicit flush API and destructor flush, mmap-backed slabs and large spans,
+  `include/velocity/alloc.h`, ABI v2): size classes (16–32768 B), per-thread free caches
+  (initially locked; single-owner seqlock from Phase 20) with explicit flush API and
+  destructor flush, mmap-backed slabs and large spans,
   over-aligned allocations, calloc/realloc with overflow checks, double-free detection,
   atomic counters/gauges. Not linked into `libvelocity.so` and not interposing `malloc`/`free`.
 - Phase 15 allocator hardening: per-slab `outstanding` accounting + O(1) `munmap`
@@ -129,12 +130,61 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
     27 entries + 12 controls, verify true/zero stderr; repeated strict steady smoke 0/100
     failures; `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh` rc=0;
     `git diff --check` clean.
+- Phase 20 Velocity Memory allocator deep optimization:
+  - `src/alloc/alloc.c`: per-operation TLS-cache spin lock replaced by single-owner seqlock
+    publication (odd `seq` + release fence before mutation, release-store `seq+2` after);
+    `velocity_alloc_verify` uses a stop/retry protocol (all class locks ascending -> registry,
+    set every registered cache `stop=1`, retry the full cache+slab scan until all visited
+    cache sequences are stable/even; stopped caches fall back to the class-lock path).
+    Lock order is class locks ascending -> registry with no cache locks; flush,
+    remote-overflow batching and thread-exit destructor still serialize via the class lock.
+  - Contention-adaptive miss pacing: class-lock contention sets the calling thread's TLS
+    `miss_pace`; only such threads execute an atomic exchange at an empty-cache TLS->global
+    miss (uncontended/single-thread paths pay nothing).
+  - Validation-only refactor (`VEL_MAGIC_ACTIVE` once + shared `release_active_block`),
+    delayed cache count publication in flush/remote-overflow, unconditional
+    `slab->outstanding--` in global push, and burst-friendly slab sizing
+    (`target_blocks = payload <= 4096 ? 64 : 8`, 64 KiB floor/4 KiB alignment; larger
+    classes keep 8-block sizing to bound RSS).
+  - `tests/test_alloc.c`: `test_phase20_verify_stop_and_cache_paths` (verify stop/retry and
+    snapshot races against remote-free overflow with/without periodic flush, hot TLS
+    pop/push/overflow/flush and TLS-destructor threads; content preservation and zero
+    residual state) and `test_phase20_slab_burst_reclamation` (64 blocks each at
+    1024/2048/4096 B -> exactly 3 slabs; flush returns 48; zero residual state; verify OK).
+    Existing assertions unchanged; final `invalid_frees == 1` preserved.
+  - Rejected: batch TLS refill (failed existing cache-ownership/lifetime assertions at
+    `tests/test_alloc.c:556/557` and `1449/1450/1451`), ticket/MCS/pthread-mutex class locks,
+    TTAS/spin/yield and layout-shift variants, deferred-reclamation/same-thread batch flush,
+    owner-aware remote-free-into-allocator-cache, lock-removal-only (paired MPMC -11.5%),
+    validation-only alone, pop-miss pause variants, always-on pop-miss barrier/fence (~17%
+    cost at 1T `class_cache_cycle`). Partial-slab `madvise` remains unimplemented.
+  - Final static schema-6 matrix (identical GCC 16.2.1 flags/harness; `bench_p20_cand`
+    sha256 `d36552ab...`, `bench_p20_base` sha256 `2ee1c567...`; Profile A/B 5 reps x 6
+    allocators, 16T 2 reps; 72/72 invocations rc=0, valid schema 6, zero stderr, all
+    verify_ok/snapshot zero): standard summary A 37.55 vs 32.38 M logical ops/s (+16.0%
+    median, +16.6% paired, 5/5 higher), B 37.63 vs 32.25 (+16.7%/+16.5%, 4/5 higher, one B
+    rep-2 ambient outlier 28.72 vs 32.10 disclosed); ordinary steady workloads
+    (`same_thread_mixed`, `multi_class_mix`, `sustained_pressure`) +12.8–23.7% in every
+    A/B cell (paired 5/5 positive per cell); `class_cache_cycle` A +644/+173/+84/+40% and B
+    +641/+160/+102/+25% at 1/2/4/8T (8T B spread 44.8%); 1T cross-thread +17–32% with
+    thread churn ~flat; 8T/16T mostly positive except consumers -6.9% A/-1.1% B at 8T and
+    16T thread churn -1.7%; contentious 2T/4T cells near-neutral/mixed with high spread;
+    full idle-slab reclamation unchanged (74 vs 165 peak slabs, 0 after flush, 2,988 vs
+    2,992 kB RSS after free in A) with `class_cache_cycle` large-class tradeoff +0.27–0.32
+    MB peak RSS / +4.6% slab bytes in the 2048-block run (usable overhead unchanged, full
+    reclamation). Full tables, spreads, P50/P95/P99/RSS/fragmentation and limitations in
+    `BENCHMARK_RESULTS.md`; decisions in `TECHNICAL_DECISIONS.md` TD-026.
 
 ### Changed
-- Velocity Memory freed small blocks are cached per thread (cap 16/class) with a spin lock
-  visible to snapshot/verify/flush, then move to per-slab global lists under per-class locks;
-  slab state uses per-class-locked `outstanding` accounting rather than per-operation packed
-  atomics, and snapshot derives live-allocation/usable gauges during its locked walk.
+- Phase 20 replaces the per-thread Velocity Memory cache spin lock with single-owner
+  seqlock publication, stop/retry verification, contention-adaptive miss pacing and
+  64-block slab sizing for <=4096 B payload classes; snapshot remains lock-safe and
+  momentarily approximate for live/cached gauges, while verification is the strict
+  ownership/lifetime check (class locks ascending -> registry; no cache locks).
+- Velocity Memory freed small blocks are cached per thread (cap 16/class), then move to
+  per-slab global lists under per-class locks; slab state uses per-class-locked
+  `outstanding` accounting rather than per-operation packed atomics, and snapshot derives
+  live-allocation/usable gauges during its locked walk.
 - `velocity-allocator-bench` defaults to 3 runs + warm-up; existing CLI flags and schema v1
   convenience fields are preserved alongside `schema_version=2`.
 
@@ -149,6 +199,16 @@ All notable changes to Velocity Engine. Release-candidate build: 0.2.0-rc2.
   exist, and historical rc1 checklist status is marked as historical.
 
 ### Verification
+- Phase 20 final tree (`src/alloc/alloc.c` sha256 `f43c9580...`): GCC Release `-Werror`
+  37/37, GCC strict Release `-Werror` 37/37, Clang 23.1.7 Release `-Werror` 37/37,
+  ASan/UBSan 37/37, scoped LSan 34/34 (3 Vulkan/Proton tests excluded due to third-party
+  `libVkLayer_pacer.so`), Clang TSan 4/4 (`alloc_unit`, `alloc_bench_smoke`,
+  `alloc_bench_glibc_smoke`, `alloc_bench_steady_smoke`), opt-in shim 38/38;
+  `tests/test_alloc_steady.sh` and `tests/test_memory_eval.sh` rc=0; repeated strict steady
+  smoke 0/100 failures; ASan/TSan steady JSON schema 6 with 27 workloads + 12 controls,
+  verify true, zero snapshot state/zero stderr; `git diff --check` clean. Matrix: all 72
+  invocations rc=0, valid schema 6, zero stderr, verify true, Velocity post-steady snapshot
+  zero; mimalloc unavailable; `perf record` blocked by `perf_event_paranoid=2`; PSI absent.
 - Phase 19 final tree: GCC Release `-Werror` 37/37, GCC strict 37/37, Clang 23.1.7 37/37,
   ASan/UBSan 37/37 (`detect_leaks=0`, `halt_on_error=1`), scoped LSan 34/34 (3
   Vulkan/Proton tests excluded due to third-party `libVkLayer_pacer.so`), Clang TSan 4/4
