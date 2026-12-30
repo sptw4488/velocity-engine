@@ -50,8 +50,10 @@
   - Phase 18 commit `19ca96f` run `52562800825` passed 8/8 jobs.
   - Phase 19 commit `be3bfc7` run `52648891552` passed 8/8 jobs
     (`https://github.com/sptw4488/velocity-engine/actions/runs/52648891552`).
-  - Phase 20 commit CI result/URL is recorded in the session completion report after push;
-    the workflow includes the allocator TSan regex
+  - Phase 20 commit `6c960ba` run `52786593789` passed 8/8 jobs
+    (`https://github.com/sptw4488/velocity-engine/actions/runs/52786593789`), including
+    GCC/Clang build-test, ASan/UBSan+LSan sanitizers, allocator TSan, opt-in memory-shim
+    and Ubuntu/Debian/Fedora distro builds. The workflow includes the allocator TSan regex
     `^(alloc_unit|alloc_bench_smoke|alloc_bench_glibc_smoke|alloc_bench_steady_smoke)$`
     and the opt-in memory-shim build/tests job.
   - Run `52552184869` on Phase 17 commit `2ceb6c6` passed 8/8 jobs (including new
