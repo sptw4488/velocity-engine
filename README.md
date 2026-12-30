@@ -1,18 +1,34 @@
 # Velocity Engine
 
-Modular, low-overhead Linux gaming diagnostics and optimization framework.
+Building a high-performance native Linux gaming optimization and diagnostics framework. Current focus: a standalone Memory allocator; native CPU/GPU optimization libraries are planned. Built with C17/C++20, Vulkan, OpenGL and Proton integration.
 **Diagnostics-only by default.** No system-wide changes, no root required, no network telemetry.
 
 Status: **0.2.0-rc2**. Phases 0–20 delivered; Phase 21 is in preparation (profiling/design gate not yet executed). 37/37 tests pass in Release, `-Werror`, GCC and Clang builds, and ASan/UBSan builds on the test host; the scoped LSan core/CLI subset passes 34/34, Clang TSan passes `alloc_unit`, `alloc_bench_smoke`, `alloc_bench_glibc_smoke` and `alloc_bench_steady_smoke` (4/4), and the optional experimental shim build (`-DVELOCITY_BUILD_MEMORY_SHIM=ON`) adds a self-test and passes 38/38.
 Real GLX/EGL, headless Vulkan swapchain, and Proton-environment tests are included; unavailable hardware is explicitly listed as pending.
 A standalone opt-in **Velocity Memory** allocator prototype (`libvelocityalloc.so`) is included for evaluation and benchmarking, with per-thread stats, single-owner seqlock TLS caches, contention-adaptive miss pacing, remote-free overflow batching with padded class spinlocks, burst-friendly slab sizing, safe idle-slab reclamation, a versioned snapshot/verification ABI (verify stop/retry strict metadata scan), repeated-run scaling/contention and sustained steady-state benchmarks, and explicitly opt-in isolated child-process evaluation (`velocity memory-eval`). It does **not** replace the system allocator, and its experimental preload shim is never installed or injected automatically.
 
-## Development status
+## Current development status
 
-- **Delivered:** Phases 0–20, including the standalone Velocity Memory allocator prototype and its Phase 20 validation. This does not make it a production or system-wide `malloc` replacement.
-- **Current work:** Phase 21 preparation. The next step is to profile the unchanged Phase 20 build and establish repeatable interleaved A/A measurements (at least 10 repetitions) before selecting at most two allocator bottlenecks. Phase 21 profiling has not yet produced results or code changes.
-- **CPU/GPU direction:** Current CPU and GPU modules provide diagnostics and telemetry. The repository does not yet build independent native CPU or GPU optimization shared libraries; those remain planned.
-- **Game validation:** Real Proton game-performance testing is deferred until the planned Memory, CPU and GPU optimization components are implemented and validated. No FPS or game-performance uplift is claimed.
+**Project stage:** 0.2.0-rc2. Phases 0–20 are delivered. The current implementation is a validated Linux diagnostics/observability framework plus an experimental standalone Memory allocator prototype. The project is not yet a complete native gaming optimization suite.
+
+### What exists today
+
+- **Diagnostics and instrumentation:** CPU and memory diagnostics, GPU/driver telemetry, observational Vulkan layer, opt-in GLX/EGL instrumentation, frame-trace analysis, CLI/monitoring and Proton environment-preserving launch support.
+- **Velocity Memory:** `libvelocityalloc.so`, a standalone C ABI v2 allocator prototype. Phase 20 completed its latest deep optimization and validation work: owner-seqlock TLS caches, verify stop/retry, contention-adaptive miss pacing, slab sizing changes, extensive correctness/sanitizer coverage and repeated schema-6 benchmarks.
+- **Safety boundary:** Velocity Memory is not the system allocator, is not wired into game processes and does not replace glibc. The separate preload shim remains experimental, opt-in, uninstalled and never injected automatically.
+- **Validation scope:** The recorded release-candidate validation is on x86_64 Linux with Intel/Mesa/ANV. AMD/NVIDIA hardware and real Proton game-performance validation remain pending.
+
+### What is being developed next
+
+| Phase | Work | Current state |
+|---|---|---|
+| 21 | Profile the unchanged Phase 20 allocator, establish at least 10 interleaved A/A repetitions, collect available `perf` / `perf c2c` / lock-contention evidence, then select at most two measured bottlenecks and design a safe change | Preparation; profiling has not yet run |
+| 22 | Implement only an evidence-backed Memory design; preserve ABI v2, ownership, TLS cache cap 16, destructor/flush behavior, snapshot/verify, slab reclamation and shim delegation | Planned; depends on Phase 21 |
+| 23 | Develop a separate native CPU optimization library with its own ABI, tests and workload-specific benchmarks | Planned; not present in the current build |
+| 24 | Develop a separate native GPU optimization library with its own ABI, driver-aware tests and workload-specific benchmarks | Planned; not present in the current build |
+| 25 | Validate the completed components together, test real games through Proton/Vulkan, and run the final comprehensive cross-component benchmark | Deferred until Phases 22–24 are complete |
+
+**Important distinction:** the existing CPU/GPU code provides diagnostics, telemetry and instrumentation; it is not yet the planned native CPU/GPU optimization libraries. Phase 21 is profiling/design only, not an implementation phase. No game FPS uplift has been measured or is claimed. Component-level benchmarks during development are for diagnosis and regression checks; the final comprehensive benchmark comes after all planned components and optimizations are complete.
 
 ## Build
 
